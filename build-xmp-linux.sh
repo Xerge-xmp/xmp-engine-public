@@ -292,5 +292,5 @@ strip "build-linux/$FFPROBE_OUT" -o "$DEPLOY_DIR/ffprobe"
 strip "$LIBMPV" -o "$DEPLOY_DIR/libmpv.so"
 git -C "$ENGINE_DIR" rev-parse HEAD > "$DEPLOY_DIR/engine-commit.txt"
 for f in xmpe mpv ffmpeg ffprobe libmpv.so engine-commit.txt; do echo "  $f  $(du -h "$DEPLOY_DIR/$f" | cut -f1)"; done
-bash "$ENGINE_DIR/../xmplayer_windows/scripts/stage-linux-mpv-deps.sh" "$ENGINE_DIR/build-linux-libmpv"
+bash "$ENGINE_DIR/../xmplayer_windows/scripts/stage-linux-mpv-deps.sh" "$ENGINE_DIR/build-linux"   # xmpe's libva set (x11 + wayland + drm) covers libmpv's
 echo "Linux engine: done"

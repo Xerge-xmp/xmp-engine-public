@@ -1,7 +1,7 @@
 # xmp-engine — the media engine of the XMPlayer apps (Android, Windows, Linux, Mac), its source
 
 This is the source of the player engine (mpv, FFmpeg and the libraries they use) that the XMPlayer apps ship, exactly
-as built for the release this tag names (`engine-443ccb71cf`: commit 443ccb71cf of the engine's own repository). It is
+as built for the release this tag names (`engine-5b6ff7dcf4`: commit 5b6ff7dcf4 of the engine's own repository). It is
 [mpv](https://mpv.io) with our changes, built by the `build-xmp-android*.sh` scripts (Android) and
 `build-xmp-mingw.sh`, `build-xmp-win-arm64.sh`, `build-xmp-linux.sh`, `build-xmp-mac.sh` (desktop) at the top of
 this tree.

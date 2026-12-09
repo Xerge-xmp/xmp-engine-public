@@ -1,0 +1,3771 @@
+--- /dev/null
++++ b/libavcodec/xmp_teletextdec.c
+@@ -0,0 +1,3738 @@
++/*
++ * Teletext subtitle decoder (EBU teletext, ETS 300 706 / EN 300 472) without libzvbi
++ * Copyright (c) 2026 XMPlayer
++ *
++ * Ported from libzvbi 0.2.44 — src/packet.c, teletext.c, lang.c, exp-txt.c, cache.c, hamm.c —
++ * Copyright (C) 2000-2008 Michael H. Schimek, GNU Library General Public License version 2 or later; and from
++ * FFmpeg's libavcodec/libzvbi-teletextdec.c, Copyright (c) 2005-2010, 2012 Wolfram Gloger,
++ * Copyright (c) 2013 Marton Balint, LGPL version 2.1 or later.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * A text / ASS teletext decoder for AV_CODEC_ID_DVB_TELETEXT that needs no external library. It is libzvbi's teletext
++ * decoder carried over — page assembly, the page cache, MIP / BTT / MOT / POP / DRCS pages, the X/26 - X/29
++ * packets, the Level 3.5 page formatting with enhancement data, objects and the navigation row — and FFmpeg's
++ * libzvbi_teletext around it (its options, its ASS / text output), so a player that drives libzvbi_teletext gets the
++ * same events from this one. Bitmap output (txt_format=bitmap) is not offered: it answers AVERROR(ENOSYS), and a
++ * player falls back to its text path. One addition: txt_lang (the stream's language list, one ISO 639-2 code per
++ * declared page) picks the region of a page whose magazine has no character set designation.
++ */
++
++#include <string.h>
++
++#include "avcodec.h"
++#include "codec_internal.h"
++#include "decode.h"
++#include "dvbtxt.h"
++#include "ass.h"
++#include "libavutil/avstring.h"
++#include "libavutil/bprint.h"
++#include "libavutil/common.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/reverse.h"
++#include "libavutil/thread.h"
++
++#define ROWS                25
++#define COLUMNS             40
++#define EXT_COLUMNS         41
++#define LAST_ROW            ((ROWS - 1) * EXT_COLUMNS)
++#define MAX_BUFFERED_PAGES  25
++#define MAX_SLICES          64
++#define TEXT_MAXSZ          (25 * (56 + 1) * 4 + 2)
++#define VBI_ANY_SUBNO       0x3F7F
++#define NO_PAGE(pgno)       (((pgno) & 0xFF) == 0xFF)
++
++/* lang.h */
++enum {
++    LATIN_G0 = 1, LATIN_G2, CYRILLIC_1_G0, CYRILLIC_2_G0, CYRILLIC_3_G0, CYRILLIC_G2, GREEK_G0, GREEK_G2, ARABIC_G0,
++    ARABIC_G2, HEBREW_G0, BLOCK_MOSAIC_G1, SMOOTH_MOSAIC_G3
++};
++enum {
++    NO_SUBSET, CZECH_SLOVAK, ENGLISH, ESTONIAN, FRENCH, GERMAN, ITALIAN, LETT_LITH, POLISH, PORTUG_SPANISH, RUMANIAN,
++    SERB_CRO_SLO, SWE_FIN_HUN, TURKISH
++};
++typedef struct FontDescr { int G0, G2, subset; } FontDescr;
++
++/* format.h */
++enum { VBI_BLACK, VBI_RED, VBI_GREEN, VBI_YELLOW, VBI_BLUE, VBI_MAGENTA, VBI_CYAN, VBI_WHITE };
++#define VBI_TRANSPARENT_BLACK 8
++enum { VBI_TRANSPARENT_SPACE, VBI_TRANSPARENT_FULL, VBI_SEMI_TRANSPARENT, VBI_OPAQUE };
++enum {
++    VBI_NORMAL_SIZE, VBI_DOUBLE_WIDTH, VBI_DOUBLE_HEIGHT, VBI_DOUBLE_SIZE, VBI_OVER_TOP, VBI_OVER_BOTTOM,
++    VBI_DOUBLE_HEIGHT2, VBI_DOUBLE_SIZE2
++};
++#define VBI_RGBA(r, g, b) ((((r) & 0xFF) << 0) | (((g) & 0xFF) << 8) | (((b) & 0xFF) << 16) | (0xFFu << 24))
++#define VBI_R(rgba) (((rgba) >> 0) & 0xFF)
++#define VBI_G(rgba) (((rgba) >> 8) & 0xFF)
++#define VBI_B(rgba) (((rgba) >> 16) & 0xFF)
++
++/* vt.h / vbi.h / cache.h */
++enum {
++    PAGE_FUNCTION_ACI = -5, PAGE_FUNCTION_EPG = -4, PAGE_FUNCTION_EACEM_TRIGGER = -3, PAGE_FUNCTION_DISCARD = -2,
++    PAGE_FUNCTION_UNKNOWN = -1, PAGE_FUNCTION_LOP = 0, PAGE_FUNCTION_DATA, PAGE_FUNCTION_GPOP, PAGE_FUNCTION_POP,
++    PAGE_FUNCTION_GDRCS, PAGE_FUNCTION_DRCS, PAGE_FUNCTION_MOT, PAGE_FUNCTION_MIP, PAGE_FUNCTION_BTT,
++    PAGE_FUNCTION_AIT, PAGE_FUNCTION_MPT, PAGE_FUNCTION_MPT_EX
++};
++enum {
++    VBI_NO_PAGE = 0x00, VBI_NORMAL_PAGE = 0x01, VBI_SUBTITLE_PAGE = 0x70, VBI_CLOCK_PAGE = 0x79,
++    VBI_CURRENT_PROGR = 0x7C, VBI_NOT_PUBLIC = 0x80, VBI_PROGR_SCHEDULE = 0x81, VBI_CA_DATA_BROADCAST = 0xE0,
++    VBI_EPG_DATA = 0xE3, VBI_SYSTEM_PAGE = 0xE7, VBI_DISP_SYSTEM_PAGE = 0xF7, VBI_KEYWORD_SEARCH_LIST = 0xF9,
++    VBI_TOP_BLOCK = 0xFA, VBI_TOP_GROUP = 0xFB, VBI_TRIGGER_DATA = 0xFC, VBI_ACI = 0xFD, VBI_TOP_PAGE = 0xFE,
++    VBI_UNKNOWN_PAGE = 0xFF
++};
++enum { TOP_PAGE_FUNCTION_MPT = 1, TOP_PAGE_FUNCTION_AIT, TOP_PAGE_FUNCTION_MPT_EX };
++enum {
++    BTT_NO_PAGE = 0, BTT_SUBTITLE, BTT_PROGR_INDEX_S, BTT_PROGR_INDEX_M, BTT_BLOCK_S, BTT_BLOCK_M, BTT_GROUP_S,
++    BTT_GROUP_M, BTT_NORMAL_S, BTT_NORMAL_9, BTT_NORMAL_M, BTT_NORMAL_11
++};
++enum { LOCAL_ENHANCEMENT_DATA = 0, OBJECT_TYPE_NONE = 0, OBJECT_TYPE_ACTIVE, OBJECT_TYPE_ADAPTIVE, OBJECT_TYPE_PASSIVE };
++enum { DRCS_MODE_12_10_1, DRCS_MODE_12_10_2, DRCS_MODE_12_10_4, DRCS_MODE_6_5_4 };
++#define C4_ERASE_PAGE        0x000080
++#define C5_NEWSFLASH         0x004000
++#define C6_SUBTITLE          0x008000
++#define C7_SUPPRESS_HEADER   0x010000
++#define C9_INTERRUPTED       0x040000
++#define C10_INHIBIT_DISPLAY  0x080000
++#define C11_MAGAZINE_SERIAL  0x100000
++#define SUBCODE_UNKNOWN      0xFFFF
++
++/* ── the character sets: libzvbi's lang.c ─────────────────────────────────────────────────────────────────────────── */
++
++/* ETS 300 706 Table 32, 33, 34 (lang.c vbi_font_descriptors) */
++static const FontDescr font_descriptors[88] = {
++    /* 0 - Western and Central Europe */
++    { LATIN_G0, LATIN_G2, ENGLISH },
++    { LATIN_G0, LATIN_G2, GERMAN },
++    { LATIN_G0, LATIN_G2, SWE_FIN_HUN },
++    { LATIN_G0, LATIN_G2, ITALIAN },
++    { LATIN_G0, LATIN_G2, FRENCH },
++    { LATIN_G0, LATIN_G2, PORTUG_SPANISH },
++    { LATIN_G0, LATIN_G2, CZECH_SLOVAK },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++
++    /* 8 - Eastern Europe */
++    { LATIN_G0, LATIN_G2, POLISH },
++    { LATIN_G0, LATIN_G2, GERMAN },
++    { LATIN_G0, LATIN_G2, SWE_FIN_HUN },
++    { LATIN_G0, LATIN_G2, ITALIAN },
++    { LATIN_G0, LATIN_G2, FRENCH },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, CZECH_SLOVAK },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++
++    /* 16 - Western Europe and Turkey */
++    { LATIN_G0, LATIN_G2, ENGLISH },
++    { LATIN_G0, LATIN_G2, GERMAN },
++    { LATIN_G0, LATIN_G2, SWE_FIN_HUN },
++    { LATIN_G0, LATIN_G2, ITALIAN },
++    { LATIN_G0, LATIN_G2, FRENCH },
++    { LATIN_G0, LATIN_G2, PORTUG_SPANISH },
++    { LATIN_G0, LATIN_G2, TURKISH },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++
++    /* 24 - Central and Southeast Europe */
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, SERB_CRO_SLO },
++    { LATIN_G0, LATIN_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, RUMANIAN },
++
++    /* 32 - Cyrillic */
++    { CYRILLIC_1_G0, CYRILLIC_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, GERMAN },
++    { LATIN_G0, LATIN_G2, ESTONIAN },
++    { LATIN_G0, LATIN_G2, LETT_LITH },
++    { CYRILLIC_2_G0, CYRILLIC_G2, NO_SUBSET },
++    { CYRILLIC_3_G0, CYRILLIC_G2, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, CZECH_SLOVAK },
++    { 0, 0, NO_SUBSET },
++
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++
++    /* 48 */
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { LATIN_G0, LATIN_G2, TURKISH },
++    { GREEK_G0, GREEK_G2, NO_SUBSET },
++
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++
++    /* 64 - Arabic */
++    { LATIN_G0, ARABIC_G2, ENGLISH },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { LATIN_G0, ARABIC_G2, FRENCH },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { ARABIC_G0, ARABIC_G2, NO_SUBSET },
++
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++
++    /* 80 */
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { HEBREW_G0, ARABIC_G2, NO_SUBSET },
++    { 0, 0, NO_SUBSET },
++    { ARABIC_G0, ARABIC_G2, NO_SUBSET },
++};
++
++static const unsigned short
++national_subset[14][13] = {
++  { 0x0023u, 0x0024u, 0x0040u, 0x005Bu, 0x005Cu, 0x005Du, 0x005Eu, 0x005Fu, 0x0060u, 0x007Bu, 0x007Cu, 0x007Du, 0x007Eu },
++  { 0x0023u, 0x016Fu, 0x010Du, 0x0165u, 0x017Eu, 0x00FDu, 0x00EDu, 0x0159u, 0x00E9u, 0x00E1u, 0x011Bu, 0x00FAu, 0x0161u },
++  { 0x00A3u, 0x0024u, 0x0040u, 0x2190u, 0x00BDu, 0x2192u, 0x2191u, 0x0023u, 0x2014u, 0x00BCu, 0x2016u, 0x00BEu, 0x00F7u },
++  { 0x0023u, 0x00F5u, 0x0160u, 0x00C4u, 0x00D6u, 0x017Du, 0x00DCu, 0x00D5u, 0x0161u, 0x00E4u, 0x00F6u, 0x017Eu, 0x00FCu },
++  { 0x00E9u, 0x00EFu, 0x00E0u, 0x00EBu, 0x00EAu, 0x00F9u, 0x00EEu, 0x0023u, 0x00E8u, 0x00E2u, 0x00F4u, 0x00FBu, 0x00E7u },
++  { 0x0023u, 0x0024u, 0x00A7u, 0x00C4u, 0x00D6u, 0x00DCu, 0x005Eu, 0x005Fu, 0x00B0u, 0x00E4u, 0x00F6u, 0x00FCu, 0x00DFu },
++  { 0x00A3u, 0x0024u, 0x00E9u, 0x00B0u, 0x00E7u, 0x2192u, 0x2191u, 0x0023u, 0x00F9u, 0x00E0u, 0x00F2u, 0x00E8u, 0x00ECu },
++  { 0x0023u, 0x0024u, 0x0160u, 0x0117u, 0x0229u, 0x017Du, 0x010Du, 0x016Bu, 0x0161u, 0x0105u, 0x0173u, 0x017Eu, 0x012Fu },
++  { 0x0023u, 0x0144u, 0x0105u, 0x01B5u, 0x015Au, 0x0141u, 0x0107u, 0x00F3u, 0x0119u, 0x017Cu, 0x015Bu, 0x0142u, 0x017Au },
++  { 0x00E7u, 0x0024u, 0x00A1u, 0x00E1u, 0x00E9u, 0x00EDu, 0x00F3u, 0x00FAu, 0x00BFu, 0x00FCu, 0x00F1u, 0x00E8u, 0x00E0u },
++  { 0x0023u, 0x00A4u, 0x0162u, 0x00C2u, 0x015Eu, 0x01CDu, 0x00CDu, 0x0131u, 0x0163u, 0x00E2u, 0x015Fu, 0X01CEu, 0x00EEu },
++  { 0x0023u, 0x00CBu, 0x010Cu, 0x0106u, 0x017Du, 0x00D0u, 0x0160u, 0x00EBu, 0x010Du, 0x0107u, 0x017Eu, 0x00F0u, 0x0161u },
++  { 0x0023u, 0x00A4u, 0x00C9u, 0x00C4u, 0x00D6u, 0x00C5u, 0x00DCu, 0x005Fu, 0x00E9u, 0x00E4u, 0x00F6u, 0x00E5u, 0x00FCu },
++  { 0xE800u, 0x011Fu, 0x0130u, 0x015Eu, 0x00D6u, 0x00C7u, 0x00DCu, 0x011Eu, 0x0131u, 0x015Fu, 0x00F6u, 0x00E7u, 0x00FCu }
++};
++
++/*
++ *  ETS 300 706 Table 37: Latin G2 Supplementary Set
++ *
++ *  0x49 seems to be dot below; not in Unicode (except combining), use U+002E.
++ */
++static const unsigned short
++latin_g2[96] = {
++  0x00A0u, 0x00A1u, 0x00A2u, 0x00A3u, 0x0024u, 0x00A5u, 0x0023u, 0x00A7u, 0x00A4u, 0x2018u, 0x201Cu, 0x00ABu, 0x2190u, 0x2191u, 0x2192u, 0x2193u,
++  0x00B0u, 0x00B1u, 0x00B2u, 0x00B3u, 0x00D7u, 0x00B5u, 0x00B6u, 0x00B7u, 0x00F7u, 0x2019u, 0x201Du, 0x00BBu, 0x00BCu, 0x00BDu, 0x00BEu, 0x00BFu,
++  0x0020u, 0x02CBu, 0x02CAu, 0x02C6u, 0x02DCu, 0x02C9u, 0x02D8u, 0x02D9u, 0x00A8u, 0x002Eu, 0x02DAu, 0x02CFu, 0x02CDu, 0x02DDu, 0x02DBu, 0x02C7u,
++  0x2014u, 0x00B9u, 0x00AEu, 0x00A9u, 0x2122u, 0x266Au, 0x20A0u, 0x2030u, 0x0251u, 0x0020u, 0x0020u, 0x0020u, 0x215Bu, 0x215Cu, 0x215Du, 0x215Eu,
++  0x2126u, 0x00C6u, 0x00D0u, 0x00AAu, 0x0126u, 0x0020u, 0x0132u, 0x013Fu, 0x0141u, 0x00D8u, 0x0152u, 0x00BAu, 0x00DEu, 0x0166u, 0x014Au, 0x0149u,
++  0x0138u, 0x00E6u, 0x0111u, 0x00F0u, 0x0127u, 0x0131u, 0x0133u, 0x0140u, 0x0142u, 0x00F8u, 0x0153u, 0x00DFu, 0x00FEu, 0x0167u, 0x014Bu, 0x25A0u
++};
++
++/*
++ *  ETS 300 706 Table 38: Cyrillic G0 Primary Set - Option 1 - Serbian/Croatian
++ */
++static const unsigned short
++cyrillic_1_g0[64] = {
++  0x0427u, 0x0410u, 0x0411u, 0x0426u, 0x0414u, 0x0415u, 0x0424u, 0x0413u, 0x0425u, 0x0418u, 0x0408u, 0x041Au, 0x041Bu, 0x041Cu, 0x041Du, 0x041Eu,
++  0x041Fu, 0x040Cu, 0x0420u, 0x0421u, 0x0422u, 0x0423u, 0x0412u, 0x0403u, 0x0409u, 0x040Au, 0x0417u, 0x040Bu, 0x0416u, 0x0402u, 0x0428u, 0x040Fu,
++  0x0447u, 0x0430u, 0x0431u, 0x0446u, 0x0434u, 0x0435u, 0x0444u, 0x0433u, 0x0445u, 0x0438u, 0x0458u, 0x043Au, 0x043Bu, 0x043Cu, 0x043Du, 0x043Eu,
++  0x043Fu, 0x045Cu, 0x0440u, 0x0441u, 0x0442u, 0x0443u, 0x0432u, 0x0453u, 0x0459u, 0x045Au, 0x0437u, 0x045Bu, 0x0436u, 0x0452u, 0x0448u, 0x25A0u
++};
++
++/*
++ *  ETS 300 706 Table 39: Cyrillic G0 Primary Set - Option 2 - Russian/Bulgarian
++ */
++static const unsigned short
++cyrillic_2_g0[64] = {
++  0x042Eu, 0x0410u, 0x0411u, 0x0426u, 0x0414u, 0x0415u, 0x0424u, 0x0413u, 0x0425u, 0x0418u, 0x040Du, 0x041Au, 0x041Bu, 0x041Cu, 0x041Du, 0x041Eu,
++  0x041Fu, 0x042Fu, 0x0420u, 0x0421u, 0x0422u, 0x0423u, 0x0416u, 0x0412u, 0x042Cu, 0x042Au, 0x0417u, 0x0428u, 0x042Du, 0x0429u, 0x0427u, 0x042Bu,
++  0x044Eu, 0x0430u, 0x0431u, 0x0446u, 0x0434u, 0x0435u, 0x0444u, 0x0433u, 0x0445u, 0x0438u, 0x045Du, 0x043Au, 0x043Bu, 0x043Cu, 0x043Du, 0x043Eu,
++  0x043Fu, 0x044Fu, 0x0440u, 0x0441u, 0x0442u, 0x0443u, 0x0436u, 0x0432u, 0x044Cu, 0x044Au, 0x0437u, 0x0448u, 0x044Du, 0x0449u, 0x0447u, 0x25A0u
++};
++
++/*
++ *  ETS 300 706 Table 40: Cyrillic G0 Primary Set - Option 3 - Ukrainian 
++ */
++static const unsigned short
++cyrillic_3_g0[64] = {
++  0x042Eu, 0x0410u, 0x0411u, 0x0426u, 0x0414u, 0x0415u, 0x0424u, 0x0413u, 0x0425u, 0x0418u, 0x040Du, 0x041Au, 0x041Bu, 0x041Cu, 0x041Du, 0x041Eu,
++  0x041Fu, 0x042Fu, 0x0420u, 0x0421u, 0x0422u, 0x0423u, 0x0416u, 0x0412u, 0x042Cu, 0x0406u, 0x0417u, 0x0428u, 0x0404u, 0x0429u, 0x0427u, 0x0407u,
++  0x044Eu, 0x0430u, 0x0431u, 0x0446u, 0x0434u, 0x0435u, 0x0444u, 0x0433u, 0x0445u, 0x0438u, 0x045Du, 0x043Au, 0x043Bu, 0x043Cu, 0x043Du, 0x043Eu,
++  0x043Fu, 0x044Fu, 0x0440u, 0x0441u, 0x0442u, 0x0443u, 0x0436u, 0x0432u, 0x044Cu, 0x0456u, 0x0437u, 0x0448u, 0x0454u, 0x0449u, 0x0447u, 0x25A0u
++};
++
++/*
++ *  ETS 300 706 Table 41: Cyrillic G2 Supplementary Set
++ */
++static const unsigned short
++cyrillic_g2[96] = {
++  0x00A0u, 0x00A1u, 0x00A2u, 0x00A3u, 0x0020u, 0x00A5u, 0x0023u, 0x00A7u, 0x0020u, 0x2018u, 0x201Cu, 0x00ABu, 0x2190u, 0x2191u, 0x2192u, 0x2193u,
++  0x00B0u, 0x00B1u, 0x00B2u, 0x00B3u, 0x00D7u, 0x00B5u, 0x00B6u, 0x00B7u, 0x00F7u, 0x2019u, 0x201Du, 0x00BBu, 0x00BCu, 0x00BDu, 0x00BEu, 0x00BFu,
++  0x0020u, 0x02CBu, 0x02CAu, 0x02C6u, 0x02DCu, 0x02C9u, 0x02D8u, 0x02D9u, 0x00A8u, 0x002Eu, 0x02DAu, 0x02CFu, 0x02CDu, 0x02DDu, 0x02DBu, 0x02C7u,
++  0x2014u, 0x00B9u, 0x00AEu, 0x00A9u, 0x2122u, 0x266Au, 0x20A0u, 0x2030u, 0x0251u, 0x0141u, 0x0142u, 0x00DFu, 0x215Bu, 0x215Cu, 0x215Du, 0x215Eu,
++  0x0044u, 0x0045u, 0x0046u, 0x0047u, 0x0049u, 0x004Au, 0x004Bu, 0x004Cu, 0x004Eu, 0x0051u, 0x0052u, 0x0053u, 0x0055u, 0x0056u, 0x0057u, 0x005Au,
++  0x0064u, 0x0065u, 0x0066u, 0x0067u, 0x0069u, 0x006Au, 0x006Bu, 0x006Cu, 0x006Eu, 0x0071u, 0x0072u, 0x0073u, 0x0075u, 0x0076u, 0x0077u, 0x007Au
++};
++
++/*
++ *  ETS 300 706 Table 42: Greek G0 Primary Set
++ */
++static const unsigned short
++greek_g0[64] = {
++  0x0390u, 0x0391u, 0x0392u, 0x0393u, 0x0394u, 0x0395u, 0x0396u, 0x0397u, 0x0398u, 0x0399u, 0x039Au, 0x039Bu, 0x039Cu, 0x039Du, 0x039Eu, 0x039Fu,
++  0x03A0u, 0x03A1u, 0x0374u, 0x03A3u, 0x03A4u, 0x03A5u, 0x03A6u, 0x03A7u, 0x03A8u, 0x03A9u, 0x03AAu, 0x03ABu, 0x03ACu, 0x03ADu, 0x03AEu, 0x03AFu,
++  0x03B0u, 0x03B1u, 0x03B2u, 0x03B3u, 0x03B4u, 0x03B5u, 0x03B6u, 0x03B7u, 0x03B8u, 0x03B9u, 0x03BAu, 0x03BBu, 0x03BCu, 0x03BDu, 0x03BEu, 0x03BFu,
++  0x03C0u, 0x03C1u, 0x03C2u, 0x03C3u, 0x03C4u, 0x03C5u, 0x03C6u, 0x03C7u, 0x03C8u, 0x03C9u, 0x03CAu, 0x03CBu, 0x03CCu, 0x03CDu, 0x03CEu, 0x25A0u
++};
++
++/*
++ *  ETS 300 706 Table 43: Greek G2 Supplementary Set
++ */
++static const unsigned short
++greek_g2[96] = {
++  0x00A0u, 0x0061u, 0x0062u, 0x00A3u, 0x0065u, 0x0068u, 0x0069u, 0x00A7u, 0x003Au, 0x2018u, 0x201Cu, 0x006Bu, 0x2190u, 0x2191u, 0x2192u, 0x2193u,
++  0x00B0u, 0x00B1u, 0x00B2u, 0x00B3u, 0x0078u, 0x006Du, 0x006Eu, 0x0070u, 0x00F7u, 0x2019u, 0x201Du, 0x0074u, 0x00BCu, 0x00BDu, 0x00BEu, 0x0078u,
++  0x0020u, 0x02CBu, 0x02CAu, 0x02C6u, 0x02DCu, 0x02C9u, 0x02D8u, 0x02D9u, 0x00A8u, 0x002Eu, 0x02DAu, 0x02CFu, 0x02CDu, 0x02DDu, 0x02DBu, 0x02C7u,
++  0x003Fu, 0x00B9u, 0x00AEu, 0x00A9u, 0x2122u, 0x266Au, 0x20A0u, 0x2030u, 0x0251u, 0x038Au, 0x038Eu, 0x038Fu, 0x215Bu, 0x215Cu, 0x215Du, 0x215Eu,
++  0x0043u, 0x0044u, 0x0046u, 0x0047u, 0x004Au, 0x004Cu, 0x0051u, 0x0052u, 0x0053u, 0x0055u, 0x0056u, 0x0057u, 0x0059u, 0x005Au, 0x0386u, 0x0389u,
++  0x0063u, 0x0064u, 0x0066u, 0x0067u, 0x006Au, 0x006Cu, 0x0071u, 0x0072u, 0x0073u, 0x0075u, 0x0076u, 0x0077u, 0x0079u, 0x007Au, 0x0388u, 0x25A0u
++};
++
++/*
++ *  ETS 300 706 Table 44: Arabic G0 Primary Set
++ *
++ *  XXX 0X0000 is what?
++ *  Until these tables are finished use private codes U+E6xx.
++ */
++static const unsigned short
++arabic_g0[96] = {
++/*
++  0x0020, 0x0021, 0x0022, 0x00A3, 0x0024, 0x0025, 0x0000, 0x0000, 0x0029, 0x0028, 0x002A, 0x002B, 0x060C, 0x002D, 0x002E, 0x002F,
++  0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, 0x0038, 0x0039, 0x003A, 0x061B, 0x003E, 0x003D, 0x003C, 0x061F,
++  0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++  0x0630, 0x0631, 0x0632, 0x0633, 0x0634, 0x0635, 0x0636, 0x0637, 0x0638, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0023,
++  0x0640, 0x0641, 0x0642, 0x0643, 0x0644, 0x0645, 0x0646, 0x0647, 0x0648, 0x0649, 0x064A, 0x062B, 0x062D, 0x062C, 0x062E, 0x0000,
++  0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x25A0
++*/
++  0x0020u, 0x0021u, 0x0022u, 0x00A3u, 0x0024u, 0x0025u, 0xE606u, 0xE607u, 0x0029u, 0x0028u, 0x002Au, 0x002Bu, 0x060Cu, 0x002Du, 0x002Eu, 0x002Fu,
++  0x0030u, 0x0031u, 0x0032u, 0x0033u, 0x0034u, 0x0035u, 0x0036u, 0x0037u, 0x0038u, 0x0039u, 0x003Au, 0x061Bu, 0x003Eu, 0x003Du, 0x003Cu, 0x061Fu,
++  0xE620u, 0xE621u, 0xE622u, 0xE623u, 0xE624u, 0xE625u, 0xE626u, 0xE627u, 0xE628u, 0xE629u, 0xE62Au, 0xE62Bu, 0xE62Cu, 0xE62Du, 0xE62Eu, 0xE62Fu,
++  0xE630u, 0xE631u, 0xE632u, 0xE633u, 0xE634u, 0xE635u, 0xE636u, 0xE637u, 0xE638u, 0xE639u, 0xE63Au, 0xE63Bu, 0xE63Cu, 0xE63Du, 0xE63Eu, 0x0023u,
++  0xE640u, 0xE641u, 0xE642u, 0xE643u, 0xE644u, 0xE645u, 0xE646u, 0xE647u, 0xE648u, 0xE649u, 0xE64Au, 0xE64Bu, 0xE64Cu, 0xE64Du, 0xE64Eu, 0xE64Fu,
++  0xE650u, 0xE651u, 0xE652u, 0xE653u, 0xE654u, 0xE655u, 0xE656u, 0xE657u, 0xE658u, 0xE659u, 0xE65Au, 0xE65Bu, 0xE65Cu, 0xE65Du, 0xE65Eu, 0x25A0u
++};
++
++/*
++ *  ETS 300 706 Table 45: Arabic G2 Supplementary Set
++ *
++ *  XXX 0X0000 is what?
++ *  Until these tables are finished use private codes U+E7xx.
++ */
++static const unsigned short
++arabic_g2[96] = {
++/*
++  0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++  0x0660, 0x0661, 0x0662, 0x0663, 0x0664, 0x0665, 0x0666, 0x0667, 0x0668, 0x0669, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++  0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++  0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++  0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
++  0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x0000
++*/
++  0xE660u, 0xE661u, 0xE662u, 0xE663u, 0xE664u, 0xE665u, 0xE666u, 0xE667u, 0xE668u, 0xE669u, 0xE66Au, 0xE66Bu, 0xE66Cu, 0xE66Du, 0xE66Eu, 0xE66Fu,
++  0xE670u, 0xE671u, 0xE672u, 0xE673u, 0xE674u, 0xE675u, 0xE676u, 0xE677u, 0xE678u, 0xE679u, 0xE67Au, 0xE67Bu, 0xE67Cu, 0xE67Du, 0xE67Eu, 0xE67Fu,
++  0x00E0u, 0x0041u, 0x0042u, 0x0043u, 0x0044u, 0x0045u, 0x0046u, 0x0047u, 0x0048u, 0x0049u, 0x004Au, 0x004Bu, 0x004Cu, 0x004Du, 0x004Eu, 0x004Fu,
++  0x0050u, 0x0051u, 0x0052u, 0x0053u, 0x0054u, 0x0055u, 0x0056u, 0x0057u, 0x0058u, 0x0059u, 0x005Au, 0x00EBu, 0x00EAu, 0x00F9u, 0x00EEu, 0xE75Fu,
++  0x00E9u, 0x0061u, 0x0062u, 0x0063u, 0x0064u, 0x0065u, 0x0066u, 0x0067u, 0x0068u, 0x0069u, 0x006Au, 0x006Bu, 0x006Cu, 0x006Du, 0x006Eu, 0x006Fu,
++  0x0070u, 0x0071u, 0x0072u, 0x0073u, 0x0074u, 0x0075u, 0x0076u, 0x0077u, 0x0078u, 0x0079u, 0x007Au, 0x00E2u, 0x00F4u, 0x00FBu, 0x00E7u, 0x0020u
++};
++
++/*
++ *  ETS 300 706 Table 46: Hebrew G0 Primary Set
++ */
++static const unsigned short
++hebrew_g0[37] = {
++  0x2190u, 0x00BDu, 0x2192u, 0x2191u, 0x0023u,
++  0x05D0u, 0x05D1u, 0x05D2u, 0x05D3u, 0x05D4u, 0x05D5u, 0x05D6u, 0x05D7u, 0x05D8u, 0x05D9u, 0x05DAu, 0x05DBu, 0x05DCu, 0x05DDu, 0x05DEu, 0x05DFu,
++  0x05E0u, 0x05E1u, 0x05E2u, 0x05E3u, 0x05E4u, 0x05E5u, 0x05E6u, 0x05E7u, 0x05E8u, 0x05E9u, 0x05EAu, 0x20AAu, 0x2016u, 0x00BEu, 0x00F7u, 0x25A0u
++};
++
++/* lang.c vbi_teletext_unicode */
++static unsigned int teletext_unicode(int s, int n, unsigned int c)
++{
++    int i;
++
++
++    switch (s) {
++    case LATIN_G0:
++        /* shortcut */
++        if (0xF8000019u & (1u << (c & 31))) {
++            if (n > 0) {
++
++                for (i = 0; i < 13; i++)
++                    if (c == national_subset[0][i])
++                        return national_subset[n][i];
++            }
++
++            if (c == 0x24)
++                return 0x00A4u;
++            else if (c == 0x7C)
++                return 0x00A6u;
++            else if (c == 0x7F)
++                return 0x25A0u;
++        }
++
++        return c;
++
++    case LATIN_G2:
++        return latin_g2[c - 0x20];
++
++    case CYRILLIC_1_G0:
++        if (c < 0x40)
++            return c;
++        else
++            return cyrillic_1_g0[c - 0x40];
++
++    case CYRILLIC_2_G0:
++        if (c == 0x26)
++            return 0x044Bu;
++        else if (c < 0x40)
++            return c;
++        else
++            return cyrillic_2_g0[c - 0x40];
++
++    case CYRILLIC_3_G0:
++        if (c == 0x26)
++            return 0x00EFu;
++        else if (c < 0x40)
++            return c;
++        else
++            return cyrillic_3_g0[c - 0x40];
++
++    case CYRILLIC_G2:
++        return cyrillic_g2[c - 0x20];
++
++    case GREEK_G0:
++        if (c == 0x3C)
++            return 0x00ABu;
++        else if (c == 0x3E)
++            return 0x00BBu;
++        else if (c < 0x40)
++            return c;
++        else
++            return greek_g0[c - 0x40];
++
++    case GREEK_G2:
++        return greek_g2[c - 0x20];
++
++    case ARABIC_G0:
++        return arabic_g0[c - 0x20];
++
++    case ARABIC_G2:
++        return arabic_g2[c - 0x20];
++
++    case HEBREW_G0:
++        if (c < 0x5B)
++            return c;
++        else
++            return hebrew_g0[c - 0x5B];
++
++    case BLOCK_MOSAIC_G1:
++        /* 0x20 ... 0x3F -> 0xEE00 ... 0xEE1F separated */
++        /*                  0xEE20 ... 0xEE3F contiguous */
++        /* 0x60 ... 0x7F -> 0xEE40 ... 0xEE5F separated */
++        /*                  0xEE60 ... 0xEE7F contiguous */
++        return 0xEE00u + c;
++
++    case SMOOTH_MOSAIC_G3:
++        return 0xEF00u + c;
++
++    default:
++        return c;
++    }
++}
++
++/* lang.c: Unicode U+00C0 ... U+017F as Teletext accent << 12 + Latin G0 */
++static const unsigned short
++composed[12 * 16] = {
++  /* U+00C0 */
++  0x1041, 0x2041, 0x3041, 0x4041, 0x8041, 0xA041, 0x0000, 0xB043, 0x1045, 0x2045, 0x3045, 0x8045, 0x1049, 0x2049, 0x3049, 0x8049,
++  0x0000, 0x404E, 0x104F, 0x204F, 0x304F, 0x404F, 0x804F, 0x0000, 0x0000, 0x1055, 0x2055, 0x3055, 0x8055, 0x2059, 0x0000, 0x0000,
++  0x1061, 0x2061, 0x3061, 0x4061, 0x8061, 0xA061, 0x0000, 0xB063, 0x1065, 0x2065, 0x3065, 0x8065, 0x1069, 0x2069, 0x3069, 0x8069,
++  0x0000, 0x406E, 0x106F, 0x206F, 0x306F, 0x406F, 0x806F, 0x0000, 0x0000, 0x1075, 0x2075, 0x3075, 0x8075, 0x2079, 0x0000, 0x8079,
++  /* U+0100 */
++  0x5041, 0x5061, 0x6041, 0x6061, 0xE041, 0xE061, 0x2043, 0x2063, 0x3043, 0x3063, 0x7043, 0x7063, 0xF043, 0xF063, 0xF044, 0xF064,
++  0x0000, 0x0000, 0x5045, 0x5065, 0x6045, 0x6065, 0x7045, 0x7065, 0xE045, 0xE065, 0xF045, 0xF065, 0x3047, 0x3067, 0x6047, 0x6067,
++  0x7047, 0x7067, 0xB047, 0xB067, 0x3048, 0x3068, 0x0000, 0x0000, 0x4049, 0x4069, 0x5049, 0x5069, 0x6049, 0x6069, 0xE049, 0xE069,
++  0x7049, 0x0000, 0x0000, 0x0000, 0x304A, 0x306A, 0xB04B, 0xB06B, 0x0000, 0x204C, 0x206C, 0xB04C, 0xB06C, 0xF04C, 0xF06C, 0x0000,
++  /* U+0140 */
++  0x0000, 0x0000, 0x0000, 0x204E, 0x206E, 0xB04E, 0xB06E, 0xF04E, 0xF06E, 0x0000, 0x0000, 0x0000, 0x504F, 0x506F, 0x604F, 0x606F,
++  0xD04F, 0xD06F, 0x0000, 0x0000, 0x2052, 0x2072, 0xB052, 0xB072, 0xF052, 0xF072, 0x2053, 0x2073, 0x3053, 0x3073, 0xB053, 0xB073,
++  0xF053, 0xF073, 0xB054, 0xB074, 0xF054, 0xF074, 0x0000, 0x0000, 0x4055, 0x4075, 0x5055, 0x5075, 0x6055, 0x6075, 0xA055, 0xA075,
++  0xD055, 0xD075, 0xE055, 0xE075, 0x3057, 0x3077, 0x3059, 0x3079, 0x8059, 0x205A, 0x207A, 0x705A, 0x707A, 0xF05A, 0xF07A, 0x0000
++};
++
++/* lang.c vbi_teletext_composed_unicode: 0 when Unicode has no such letter */
++static unsigned int composed_unicode(unsigned int a, unsigned int c)
++{
++    unsigned int i;
++
++
++    if (a == 0) {
++        if (c == 0x2A)
++            return 0x0040u;
++
++        return teletext_unicode(LATIN_G0, NO_SUBSET, c);
++    }
++
++    c += a << 12;
++
++    for (i = 0; i < sizeof(composed) / sizeof(composed[0]); i++)
++        if (composed[i] == c)
++            return 0x00C0u + i;
++    return 0;
++}
++
++/* ── Hamming 8/4, 24/18 and parity (libzvbi hamm.c; the same results, proven by TOOLS/teletext-hamming-check.c) ──── */
++
++static int8_t  hamm8_inv[256];
++static uint8_t hamm8_fwd[16];
++
++static av_cold void init_static_tables(void)
++{
++    for (int v = 0; v < 16; v++) {
++        int d1 = v & 1, d2 = (v >> 1) & 1, d3 = (v >> 2) & 1, d4 = (v >> 3) & 1;
++        int p1 = 1 ^ d1 ^ d3 ^ d4, p2 = 1 ^ d1 ^ d2 ^ d4, p3 = 1 ^ d1 ^ d2 ^ d3;
++        int p4 = 1 ^ p1 ^ d1 ^ p2 ^ d2 ^ p3 ^ d3 ^ d4;
++        hamm8_fwd[v] = p1 | d1 << 1 | p2 << 2 | d2 << 3 | p3 << 4 | d3 << 5 | p4 << 6 | d4 << 7;
++    }
++    for (int x = 0; x < 256; x++) {
++        hamm8_inv[x] = -1;
++        for (int v = 0; v < 16; v++)
++            if (av_popcount(x ^ hamm8_fwd[v]) <= 1) {
++                hamm8_inv[x] = v;
++                break;
++            }
++    }
++}
++
++static int unham8(uint8_t c) { return hamm8_inv[c]; }
++static int unham16p(const uint8_t *p) { return (int)hamm8_inv[p[0]] | ((int)hamm8_inv[p[1]] << 4); }
++static int ham8(unsigned c) { return hamm8_fwd[c & 15]; }
++static int unpar8(uint8_t c) { return (av_popcount(c) & 1) ? (c & 0x7F) : -1; }
++static uint8_t par8(unsigned c) { c &= 0x7F; return c | ((av_popcount(c) & 1) ? 0 : 0x80); }
++static int is_bcd(int bcd) { return !(((bcd + 0x06666666) ^ bcd ^ 0x06666666) & 0x11111110); }
++static int bcd_digits_greater(unsigned bcd, unsigned maximum)
++{
++    maximum ^= ~0u;
++    return 0 != (((bcd + maximum) ^ bcd ^ maximum) & 0x11111110);
++}
++
++/* Hamming 24/18 (ETS 300 706 8.3): the 18 data bits, D1 at bit 0; a single bit error corrected, more: -1. */
++static int unham24p(const uint8_t *p)
++{
++    uint32_t w = p[0] | p[1] << 8 | (uint32_t)p[2] << 16;
++    int syndrome = 0, all = av_popcount(w) & 1;
++    for (int t = 0; t < 5; t++) {
++        uint32_t mask = 0;
++        for (int b = 1; b <= 23; b++)
++            if (b & (1 << t))
++                mask |= 1u << (b - 1);
++        if (!(av_popcount(w & mask) & 1))
++            syndrome |= 1 << t;
++    }
++    if (!all) {
++        if (syndrome > 23)                /* points past the 23 bits it can name: not one error */
++            return -1;
++        if (syndrome)
++            w ^= 1u << (syndrome - 1);
++    } else if (syndrome) {
++        return -1;
++    }
++    return ((w >> 2) & 1) | (((w >> 4) & 7) << 1) | (((w >> 8) & 0x7F) << 4) | (((w >> 16) & 0x7F) << 11);
++}
++
++/* ── libzvbi's data (vt.h, cache-priv.h, teletext_decoder.h) ─────────────────────────────────────────────────────── */
++
++typedef struct PageLink { int function, pgno, subno; } PageLink;
++typedef struct Triplet { uint8_t address, mode, data; } Triplet;
++typedef struct ExtFallback { int black_bg_substitution, left_panel_columns, right_panel_columns; } ExtFallback;
++
++typedef struct Extension {
++    unsigned designations;
++    unsigned charset_code[2];
++    unsigned def_screen_color, def_row_color;
++    unsigned foreground_clut, background_clut;
++    ExtFallback fallback;
++    uint8_t  drcs_clut[2 + 2 * 4 + 2 * 16];
++    uint32_t color_map[40];
++} Extension;
++
++typedef struct Lop {
++    uint8_t  raw[26][40];
++    PageLink link[6 * 6];
++    int      have_flof;
++} Lop;
++
++typedef struct AitTitle { PageLink link; uint8_t text[12]; } AitTitle;
++
++/* A (G)POP page as libzvbi lays it out: 4 * 12 * 2 little-endian 16-bit triplet pointers, then 39 * 13 + 1 triplets
++ * of 3 bytes. libzvbi writes the pointers of packet 4 past its pointer array and reads up to pointer 97, both landing in
++ * the first triplets' bytes; one byte image keeps that. */
++#define POP_POINTERS   (4 * 12 * 2)
++#define POP_TRIPLETS   (39 * 13 + 1)
++typedef struct Pop { uint8_t b[POP_POINTERS * 2 + POP_TRIPLETS * 3]; } Pop;
++static unsigned pop_pointer(const Pop *pop, int i) { return AV_RL16(pop->b + 2 * i); }
++static void pop_set_pointer(Pop *pop, int i, unsigned v) { AV_WL16(pop->b + 2 * i, v); }
++static Triplet *pop_triplet(Pop *pop, int i) { return (Triplet *)(pop->b + POP_POINTERS * 2 + 3 * i); }
++
++typedef struct CachePage {
++    struct CachePage *next;           /* the page's other versions in the cache, most recently used first */
++    int      function;
++    int      pgno, subno;
++    int      national;
++    unsigned flags;
++    unsigned lop_packets, x26_designations, x27_designations, x28_designations;
++    union {
++        Lop unknown;
++        Lop lop;
++        struct { Lop lop; Triplet enh[16 * 13]; } enh_lop;
++        struct { Lop lop; Triplet enh[16 * 13]; Extension ext; } ext_lop;
++        Pop pop;
++        struct { Lop lop; uint8_t chars[48][60]; uint8_t mode[48]; uint64_t invalid; } drcs;
++        struct { AitTitle title[46]; unsigned checksum; } ait;
++    } data;
++} CachePage;
++
++typedef struct PopLink {
++    int pgno;
++    ExtFallback fallback;
++    struct { int type, address; } default_obj[2];
++} PopLink;
++
++typedef struct Magazine {
++    Extension extension;
++    int8_t    pop_lut[0x100];
++    int8_t    drcs_lut[0x100];
++    PopLink   pop_link[2][8];
++    int       drcs_link[2][8];
++} Magazine;
++
++typedef struct PageStat {
++    uint8_t  page_type;
++    uint8_t  charset_code;
++    uint16_t subcode;
++} PageStat;
++
++typedef struct RawPage {
++    CachePage page;
++    uint8_t   lop_raw[26][40];
++    unsigned  lop_packets;
++    int       num_triplets;
++} RawPage;
++
++/* vbi_char / vbi_page (format.h): what a formatted page holds */
++typedef struct VbiChar {
++    unsigned underline : 1, bold : 1, italic : 1, flash : 1, conceal : 1, proportional : 1, link : 1;
++    uint8_t  size, opacity, foreground, background, drcs_clut_offs;
++    uint16_t unicode;
++} VbiChar;
++
++typedef struct VbiPage {
++    int pgno, subno, rows, columns;
++    VbiChar text[ROWS * EXT_COLUMNS];
++    int screen_color, screen_opacity;
++    uint32_t color_map[40];
++    struct { int pgno, subno; } nav_link[6];
++    const FontDescr *font[2];
++    int page_opacity[2], boxed_opacity[2];
++} VbiPage;
++
++typedef struct TxtPending { AVSubtitleRect *rect; int64_t pts; } TxtPending;
++
++typedef struct XmpTeletextContext {
++    AVClass        *class;
++    char           *pgno;
++    int             default_region;
++    int             chop_top;
++    int             format_id;            /* 0 = bitmap (refused), 1 = text, 2 = ass */
++    int             x_offset, y_offset;   /* bitmap options, taken as libzvbi_teletext takes them */
++    int             chop_spaces;
++    int             sub_duration;
++    int             transparent_bg, opacity;
++    char           *lang;
++
++    /* libzvbi's decoder: struct teletext */
++    int             region;               /* vt.region: the default character set code */
++    PageLink        header_page;
++    uint8_t         header[40];
++    RawPage         raw_page[8];
++    RawPage        *current;
++
++    /* libzvbi's network (cache_network) and its page cache */
++    PageLink        initial_page;
++    PageLink        btt_link[2 * 5];
++    int             have_top;
++    Magazine        magazines[8];
++    PageStat        page_stat[0x800];
++    CachePage      *cache[0x800];         /* by pgno - 0x100 */
++
++    /* libzvbi_teletext */
++    uint8_t         declared[0x800];
++    uint8_t         subtitle_map[0x800];
++    int8_t          page_lang[0x800];     /* declared page -> its entry in langs[], -1 none */
++    char            langs[16][4];
++    int             nb_langs;
++    int             last_pgno;
++    uint8_t         last_p5;
++    uint8_t         lines[MAX_SLICES][42];
++    int64_t         pts;
++    TxtPending      pages[MAX_BUFFERED_PAGES];
++    int             nb_pages;
++    int             readorder;
++    int             last_ass_alignment;
++    int             handler_ret;
++} XmpTeletextContext;
++
++static Magazine *network_magazine(XmpTeletextContext *ctx, int pgno) { return &ctx->magazines[(pgno >> 8) - 1]; }
++static PageStat *network_page_stat(XmpTeletextContext *ctx, int pgno) { return &ctx->page_stat[pgno - 0x100]; }
++
++/* ETS 300 706 Table 30: the colour map (packet.c default_color_map) */
++static const uint32_t default_color_map[40] = {
++    VBI_RGBA(0x00, 0x00, 0x00), VBI_RGBA(0xFF, 0x00, 0x00), VBI_RGBA(0x00, 0xFF, 0x00), VBI_RGBA(0xFF, 0xFF, 0x00),
++    VBI_RGBA(0x00, 0x00, 0xFF), VBI_RGBA(0xFF, 0x00, 0xFF), VBI_RGBA(0x00, 0xFF, 0xFF), VBI_RGBA(0xFF, 0xFF, 0xFF),
++    VBI_RGBA(0x00, 0x00, 0x00), VBI_RGBA(0x77, 0x00, 0x00), VBI_RGBA(0x00, 0x77, 0x00), VBI_RGBA(0x77, 0x77, 0x00),
++    VBI_RGBA(0x00, 0x00, 0x77), VBI_RGBA(0x77, 0x00, 0x77), VBI_RGBA(0x00, 0x77, 0x77), VBI_RGBA(0x77, 0x77, 0x77),
++    VBI_RGBA(0xFF, 0x00, 0x55), VBI_RGBA(0xFF, 0x77, 0x00), VBI_RGBA(0x00, 0xFF, 0x77), VBI_RGBA(0xFF, 0xFF, 0xBB),
++    VBI_RGBA(0x00, 0xCC, 0xAA), VBI_RGBA(0x55, 0x00, 0x00), VBI_RGBA(0x66, 0x55, 0x22), VBI_RGBA(0xCC, 0x77, 0x77),
++    VBI_RGBA(0x33, 0x33, 0x33), VBI_RGBA(0xFF, 0x77, 0x77), VBI_RGBA(0x77, 0xFF, 0x77), VBI_RGBA(0xFF, 0xFF, 0x77),
++    VBI_RGBA(0x77, 0x77, 0xFF), VBI_RGBA(0xFF, 0x77, 0xFF), VBI_RGBA(0x77, 0xFF, 0xFF), VBI_RGBA(0xDD, 0xDD, 0xDD),
++    /* private colours */
++    VBI_RGBA(0x00, 0x00, 0x00), VBI_RGBA(0xFF, 0xAA, 0x99), VBI_RGBA(0x44, 0xEE, 0x00), VBI_RGBA(0xFF, 0xDD, 0x00),
++    VBI_RGBA(0xFF, 0xAA, 0x99), VBI_RGBA(0xFF, 0x00, 0xFF), VBI_RGBA(0x00, 0xFF, 0xFF), VBI_RGBA(0xEE, 0xEE, 0xEE)
++};
++
++/* ── the page cache (cache.c): versions of a page by subcode, most recently used first ────────────────────────────── */
++
++/* the size of the union member a page of this function keeps (cache_page_size): what a copy carries */
++static size_t page_data_size(const CachePage *cp)
++{
++    switch (cp->function) {
++    case PAGE_FUNCTION_UNKNOWN:
++    case PAGE_FUNCTION_LOP:
++        if (cp->x28_designations & 0x13)
++            return sizeof(cp->data.ext_lop);
++        if (cp->x26_designations)
++            return sizeof(cp->data.enh_lop);
++        return sizeof(cp->data.lop);
++    case PAGE_FUNCTION_GPOP:
++    case PAGE_FUNCTION_POP:
++        return sizeof(cp->data.pop);
++    case PAGE_FUNCTION_GDRCS:
++    case PAGE_FUNCTION_DRCS:
++        return sizeof(cp->data.drcs);
++    case PAGE_FUNCTION_AIT:
++        return sizeof(cp->data.ait);
++    default:
++        return sizeof(cp->data);
++    }
++}
++
++/* page_by_pgno: the first version (most recently used first) whose subcode matches under the mask; found = moved to
++ * the front ("find faster next time") */
++static CachePage *page_by_pgno(XmpTeletextContext *ctx, int pgno, int subno, int subno_mask)
++{
++    CachePage **head = &ctx->cache[pgno - 0x100], **pp;
++    subno &= subno_mask;
++    for (pp = head; *pp; pp = &(*pp)->next) {
++        CachePage *cp = *pp;
++        if ((cp->subno & subno_mask) == subno) {
++            *pp = cp->next;
++            cp->next = *head;
++            *head = cp;
++            return cp;
++        }
++    }
++    return NULL;
++}
++
++/* _vbi_cache_get_page */
++static CachePage *cache_get_page(XmpTeletextContext *ctx, int pgno, int subno, int subno_mask)
++{
++    if (pgno < 0x100 || pgno > 0x8FF || (pgno & 0xFF) == 0xFF)
++        return NULL;
++    if (subno == VBI_ANY_SUBNO)
++        subno_mask = 0;
++    return page_by_pgno(ctx, pgno, subno, subno_mask);
++}
++
++/* _vbi_cache_put_page: the version this one replaces (one version of a page without subpages, a clock or a rolling
++ * page; a version per subpage otherwise) is dropped; the copy keeps the union member of its function only. */
++static CachePage *cache_put_page(XmpTeletextContext *ctx, const CachePage *cp)
++{
++    int subno, subno_mask;
++    CachePage *old_cp, *new_cp;
++    size_t size;
++
++    if ((cp->pgno & 0xFF) == 0xFF)
++        return NULL;
++    subno = cp->subno;
++    subno_mask = 0;
++    if (is_bcd(cp->pgno)) {
++        if (subno) {
++            int page_type = network_page_stat(ctx, cp->pgno)->page_type;
++            if (page_type == VBI_CLOCK_PAGE || subno >= 0x0100) {
++                if (bcd_digits_greater(subno, 0x2959) || subno > 0x2300)
++                    subno = 0;
++            } else if (bcd_digits_greater(subno, 0x79)) {
++                subno = 0;
++            } else {
++                subno_mask = 0xFF;
++            }
++        }
++    } else {
++        subno_mask = 0x000F;
++    }
++    old_cp = page_by_pgno(ctx, cp->pgno, subno & subno_mask, subno_mask);
++    if (old_cp) {
++        ctx->cache[cp->pgno - 0x100] = old_cp->next;   /* page_by_pgno moved it to the front */
++        av_free(old_cp);
++    }
++    if (!(new_cp = av_mallocz(sizeof(*new_cp)))) {
++        ctx->handler_ret = AVERROR(ENOMEM);
++        return NULL;
++    }
++    size = page_data_size(cp);
++    *new_cp = *cp;
++    memset(&new_cp->data, 0, sizeof(new_cp->data));
++    memcpy(&new_cp->data, &cp->data, size);
++    new_cp->subno = subno;
++    new_cp->next = ctx->cache[cp->pgno - 0x100];
++    ctx->cache[cp->pgno - 0x100] = new_cp;
++    return new_cp;
++}
++
++static void cache_free(XmpTeletextContext *ctx)
++{
++    for (int i = 0; i < 0x800; i++)
++        while (ctx->cache[i]) {
++            CachePage *n = ctx->cache[i]->next;
++            av_free(ctx->cache[i]);
++            ctx->cache[i] = n;
++        }
++}
++
++/* ── the network's defaults (packet.c ttx_extension_init / ttx_magazine_init / ttx_page_stat_init) ────────────────── */
++
++static void extension_init(Extension *ext)
++{
++    memset(ext, 0, sizeof(*ext));
++    ext->def_screen_color = VBI_BLACK;
++    ext->def_row_color = VBI_BLACK;
++    for (int i = 0; i < 8; ++i)
++        ext->drcs_clut[2 + i] = i & 3;
++    for (int i = 0; i < 32; ++i)
++        ext->drcs_clut[2 + 8 + i] = i & 15;
++    memcpy(ext->color_map, default_color_map, sizeof(ext->color_map));
++}
++
++static void magazine_init(Magazine *mag)
++{
++    extension_init(&mag->extension);
++    memset(mag->pop_lut, -1, sizeof(mag->pop_lut));
++    memset(mag->drcs_lut, -1, sizeof(mag->drcs_lut));
++    memset(mag->pop_link, -1, sizeof(mag->pop_link));
++    memset(mag->drcs_link, -1, sizeof(mag->drcs_link));
++}
++
++/* vbi_teletext_set_default_region */
++static void set_default_region(XmpTeletextContext *ctx, int default_region)
++{
++    if (default_region < 0 || default_region > 87)
++        return;
++    ctx->region = default_region;
++    for (int i = 0; i < 8; i++) {
++        ctx->magazines[i].extension.charset_code[0] = default_region;
++        ctx->magazines[i].extension.charset_code[1] = 0;
++    }
++}
++
++/* vbi_teletext_desync: every page in progress dropped */
++static void teletext_desync(XmpTeletextContext *ctx)
++{
++    for (int i = 0; i < 8; i++)
++        ctx->raw_page[i].page.function = PAGE_FUNCTION_DISCARD;
++}
++
++/* vbi_chsw_reset as it touches teletext: a new network (no cached page, page statistics, magazine defaults, TOP links
++ * and header forgotten), then vbi_teletext_channel_switched */
++static void channel_switched(XmpTeletextContext *ctx)
++{
++    cache_free(ctx);
++    memset(ctx->btt_link, 0, sizeof(ctx->btt_link));
++    ctx->initial_page.function = 0;
++    ctx->initial_page.pgno = 0x100;
++    ctx->initial_page.subno = VBI_ANY_SUBNO;
++    ctx->have_top = 0;
++    for (int i = 0; i < 0x800; i++) {
++        memset(&ctx->page_stat[i], 0, sizeof(ctx->page_stat[i]));
++        ctx->page_stat[i].page_type = VBI_UNKNOWN_PAGE;
++        ctx->page_stat[i].charset_code = 0xFF;
++        ctx->page_stat[i].subcode = SUBCODE_UNKNOWN;
++    }
++    for (int i = 0; i < 8; i++)
++        magazine_init(&ctx->magazines[i]);
++    set_default_region(ctx, ctx->region);
++    teletext_desync(ctx);
++    ctx->header_page.pgno = 0;
++}
++
++/* ── page links, MOT, POP, DRCS (packet.c) ──────────────────────────────────────────────────────────────────────── */
++
++static int unham_page_link(PageLink *p, const uint8_t *raw, int magazine)
++{
++    int b1, b2, b3, err, m;
++
++    err  = b1 = unham16p(raw + 0);
++    err |= b2 = unham16p(raw + 2);
++    err |= b3 = unham16p(raw + 4);
++    if (err < 0)
++        return 0;
++    m = ((b3 >> 5) & 6) + (b2 >> 7);
++    p->pgno = ((magazine ^ m) ? (magazine ^ m) : 8) * 256 + b1;
++    p->subno = (b3 * 256 + b2) & 0x3f7f;
++    return 1;
++}
++
++static void parse_mot(Magazine *mag, const uint8_t *raw, int packet)
++{
++    int err, i, j;
++
++    switch (packet) {
++    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: {
++        int index = (packet - 1) << 5;
++        for (i = 0; i < 20; index++, i++) {
++            int n0, n1;
++            if (i == 10)
++                index += 6;
++            n0 = unham8(*raw++);
++            n1 = unham8(*raw++);
++            if ((n0 | n1) < 0)
++                continue;
++            mag->pop_lut[index] = n0 & 7;
++            mag->drcs_lut[index] = n1 & 7;
++        }
++        return;
++    }
++    case 9: case 10: case 11: case 12: case 13: case 14: {
++        int index = (packet - 9) * 0x30 + 10;
++        for (i = 0; i < 20; index++, i++) {
++            int n0, n1;
++            if (i == 6 || i == 12) {
++                if (index == 0x100)
++                    break;
++                else
++                    index += 10;
++            }
++            n0 = unham8(*raw++);
++            n1 = unham8(*raw++);
++            if ((n0 | n1) < 0)
++                continue;
++            mag->pop_lut[index] = n0 & 7;
++            mag->drcs_lut[index] = n1 & 7;
++        }
++        return;
++    }
++    case 15: case 16: case 17: case 18:   /* not used */
++        return;
++    case 22: case 23:                     /* level 3.5 pops */
++        packet--;
++        /* fall through */
++    case 19: case 20: {                   /* level 2.5 pops */
++        PopLink *pop = &mag->pop_link[0][0] + (packet - 19) * 4;   /* 8 ... 15 = pop_link[1][0 ... 7] */
++        for (i = 0; i < 4; raw += 10, pop++, i++) {
++            int n[10];
++            for (err = j = 0; j < 10; j++)
++                err |= n[j] = unham8(raw[j]);
++            if (err < 0)
++                continue;
++            pop->pgno = (((n[0] & 7) ? (n[0] & 7) : 8) << 8) + (n[1] << 4) + n[2];
++            if (n[4] & 1) {
++                memset(&pop->fallback, 0, sizeof(pop->fallback));
++            } else {
++                int x = (n[4] >> 1) & 3;
++                pop->fallback.black_bg_substitution = n[4] >> 3;
++                pop->fallback.left_panel_columns = "\00\20\00\10"[x];
++                pop->fallback.right_panel_columns = "\00\00\20\10"[x];
++            }
++            pop->default_obj[0].type = n[5] & 3;
++            pop->default_obj[0].address = (n[7] << 4) + n[6];
++            pop->default_obj[1].type = n[5] >> 2;
++            pop->default_obj[1].address = (n[9] << 4) + n[8];
++        }
++        return;
++    }
++    case 21:                              /* level 2.5 drcs */
++    case 24: {                            /* level 3.5 drcs */
++        int index = (packet == 21) ? 0 : 8;
++        int *link = &mag->drcs_link[0][0];
++        int n[4];
++        for (i = 0; i < 8; raw += 4, index++, i++) {
++            for (err = j = 0; j < 4; j++)
++                err |= n[j] = unham8(raw[j]);
++            if (err < 0)
++                continue;
++            link[index] = (((n[0] & 7) ? (n[0] & 7) : 8) << 8) + (n[1] << 4) + n[2];
++        }
++        return;
++    }
++    }
++}
++
++static int parse_pop(CachePage *vtp, const uint8_t *raw, int packet)
++{
++    int designation, triplet[13];
++
++    if ((designation = unham8(raw[0])) < 0)
++        return 0;
++    raw++;
++    for (int i = 0; i < 13; raw += 3, i++)
++        triplet[i] = unham24p(raw);
++    if (packet == 26)
++        packet += designation;
++
++    switch (packet) {
++    case 1: case 2:
++        if (!(designation & 1))
++            return 0;                     /* fixed usage */
++        /* fall through */
++    case 3: case 4:
++        if (designation & 1) {
++            int index = (packet - 1) * 26;
++            for (int i = (index += 2, 1); i < 13; index += 2, i++)
++                if (triplet[i] >= 0) {
++                    pop_set_pointer(&vtp->data.pop, index + 0, triplet[i] & 0x1FF);
++                    pop_set_pointer(&vtp->data.pop, index + 1, triplet[i] >> 9);
++                }
++            return 1;
++        }
++        /* fall through */
++    default:
++        if (packet < 5 - 2 || packet > 42)   /* cases 5 ... 42, and 3 ... 4 falling through */
++            return 0;
++        {
++            Triplet *trip = pop_triplet(&vtp->data.pop, (packet - 3) * 13);
++            for (int i = 0; i < 13; trip++, i++)
++                if (triplet[i] >= 0) {
++                    trip->address = (triplet[i] >> 0) & 0x3F;
++                    trip->mode    = (triplet[i] >> 6) & 0x1F;
++                    trip->data    = (triplet[i] >> 11);
++                }
++        }
++        return 1;
++    }
++}
++
++/* convert_drcs: which pattern transfer units are unusable (only that is kept: text output has no pixels) */
++static int convert_drcs(CachePage *vtp, const uint8_t *raw)
++{
++    const uint8_t *p = raw;
++    int i, j;
++
++    vtp->data.drcs.invalid = 0;
++    for (i = 0; i < 24; p += 40, i++)
++        if (vtp->lop_packets & (2u << i)) {
++            for (j = 0; j < 20; j++)
++                if (unpar8(p[j]) < 0x40) {
++                    vtp->data.drcs.invalid |= 1ULL << (i * 2);
++                    break;
++                }
++            for (j = 20; j < 40; j++)
++                if (unpar8(p[j]) < 0x40) {
++                    vtp->data.drcs.invalid |= 1ULL << (i * 2 + 1);
++                    break;
++                }
++        } else {
++            vtp->data.drcs.invalid |= 3ULL << (i * 2);
++        }
++    for (i = 0; i < 48; i++) {
++        switch (vtp->data.drcs.mode[i]) {
++        case DRCS_MODE_12_10_1:
++            break;
++        case DRCS_MODE_12_10_2:
++            if (vtp->data.drcs.invalid & (3ULL << i))
++                vtp->data.drcs.invalid |= (3ULL << i);
++            i += 1;
++            break;
++        case DRCS_MODE_12_10_4:
++            if (vtp->data.drcs.invalid & (15ULL << i))
++                vtp->data.drcs.invalid |= (15ULL << i);
++            i += 3;
++            break;
++        case DRCS_MODE_6_5_4:
++            break;
++        default:
++            vtp->data.drcs.invalid |= (1ULL << i);
++            break;
++        }
++    }
++    return 1;
++}
++
++/* ── MIP, BTT, AIT, MPT (packet.c) ─────────────────────────────────────────────────────────────────────────────── */
++
++static int parse_mip_page(XmpTeletextContext *ctx, CachePage *vtp, int pgno, int code, int *subp_index)
++{
++    int subc, old_code, old_subc;
++    PageStat *ps;
++
++    if (code < 0)
++        return 0;
++    ps = network_page_stat(ctx, pgno);
++    if ((code >= 0x52 && code <= 0x6F) || (code >= 0xD2 && code <= 0xDF) || (code >= 0xFA && code <= 0xFC) || code == 0xFF)
++        return 1;
++    if ((code >= 0x02 && code <= 0x4F) || (code >= 0x82 && code <= 0xCF)) {
++        subc = code & 0x7F;
++        code = (code >= 0x80) ? VBI_PROGR_SCHEDULE : VBI_NORMAL_PAGE;
++    } else if (code >= 0x70 && code <= 0x77) {
++        code = VBI_SUBTITLE_PAGE;
++        subc = 0;
++        cache_get_page(ctx, pgno, 0, 0);   /* libzvbi looks the page up here (its language); the lookup orders the cache */
++    } else if ((code >= 0x50 && code <= 0x51) || (code >= 0xD0 && code <= 0xD1) || (code >= 0xE0 && code <= 0xE1) ||
++               code == 0x7B || code == 0xF8) {
++        const uint8_t *raw;
++        if (*subp_index > 10 * 13)
++            return 0;
++        raw = &vtp->data.unknown.raw[*subp_index / 13 + 15][(*subp_index % 13) * 3 + 1];
++        (*subp_index)++;
++        if ((subc = unham16p(raw) | (unham8(raw[2]) << 8)) < 0)
++            return 0;
++        if ((code & 15) == 1)
++            subc += 1 << 12;
++        else if (subc < 2)
++            return 0;
++        code = (code == 0xF8) ? VBI_KEYWORD_SEARCH_LIST :
++               (code == 0x7B) ? VBI_CURRENT_PROGR :
++               (code >= 0xE0) ? VBI_CA_DATA_BROADCAST :
++               (code >= 0xD0) ? VBI_PROGR_SCHEDULE : VBI_NORMAL_PAGE;
++    } else {
++        subc = 0;
++    }
++    old_code = ps->page_type;
++    old_subc = ps->subcode;
++    if (old_code == VBI_UNKNOWN_PAGE || old_code == VBI_SUBTITLE_PAGE || code != VBI_NO_PAGE || code == VBI_SUBTITLE_PAGE)
++        ps->page_type = code;
++    if (old_code == VBI_UNKNOWN_PAGE || subc > old_subc)
++        ps->subcode = subc;
++    return 1;
++}
++
++static int parse_mip(XmpTeletextContext *ctx, CachePage *vtp)
++{
++    int packet, pgno, i, spi = 0;
++
++    for (packet = 1, pgno = vtp->pgno & 0xF00; packet <= 8; packet++, pgno += 0x20)
++        if (vtp->lop_packets & (1u << packet)) {
++            const uint8_t *raw = vtp->data.unknown.raw[packet];
++            for (i = 0x00; i <= 0x09; raw += 2, i++)
++                if (!parse_mip_page(ctx, vtp, pgno + i, unham16p(raw), &spi))
++                    return 0;
++            for (i = 0x10; i <= 0x19; raw += 2, i++)
++                if (!parse_mip_page(ctx, vtp, pgno + i, unham16p(raw), &spi))
++                    return 0;
++        }
++    for (packet = 9, pgno = vtp->pgno & 0xF00; packet <= 14; packet++, pgno += 0x30)
++        if (vtp->lop_packets & (1u << packet)) {
++            const uint8_t *raw = vtp->data.unknown.raw[packet];
++            for (i = 0x0A; i <= 0x0F; raw += 2, i++)
++                if (!parse_mip_page(ctx, vtp, pgno + i, unham16p(raw), &spi))
++                    return 0;
++            if (packet == 14)
++                break;
++            for (i = 0x1A; i <= 0x1F; raw += 2, i++)
++                if (!parse_mip_page(ctx, vtp, pgno + i, unham16p(raw), &spi))
++                    return 0;
++            for (i = 0x2A; i <= 0x2F; raw += 2, i++)
++                if (!parse_mip_page(ctx, vtp, pgno + i, unham16p(raw), &spi))
++                    return 0;
++        }
++    return 1;
++}
++
++static const int dec2bcdp[20] = {
++    0x000, 0x040, 0x080, 0x120, 0x160, 0x200, 0x240, 0x280, 0x320, 0x360,
++    0x400, 0x440, 0x480, 0x520, 0x560, 0x600, 0x640, 0x680, 0x720, 0x760
++};
++
++static int unham_top_page_link(PageLink *pl, const uint8_t *buffer)
++{
++    int n4[8], err = 0, pgno, subno;
++
++    for (int i = 0; i < 8; ++i)
++        err |= n4[i] = unham8(buffer[i]);
++    pgno = n4[0] * 256 + n4[1] * 16 + n4[2];
++    if (err < 0 || pgno < 0x100 || pgno > 0x8FF)
++        return 0;
++    subno = (n4[3] << 12) | (n4[4] << 8) | (n4[5] << 4) | n4[6];
++    switch (n4[7]) {
++    case TOP_PAGE_FUNCTION_AIT:    pl->function = PAGE_FUNCTION_AIT;    break;
++    case TOP_PAGE_FUNCTION_MPT:    pl->function = PAGE_FUNCTION_MPT;    break;
++    case TOP_PAGE_FUNCTION_MPT_EX: pl->function = PAGE_FUNCTION_MPT_EX; break;
++    default:                       pl->function = PAGE_FUNCTION_UNKNOWN; break;
++    }
++    pl->pgno = pgno;
++    pl->subno = subno & 0x3F7F;
++    return 1;
++}
++
++/* libzvbi keeps 10 BTT links (cache_network.btt_link[2 * 5]) but stores the 15 of packets 21 ... 23: links 10 ... 14
++ * land on the fields after the array — have_top, then magazine 1's default extension — word by word. */
++static void btt_link_spill(XmpTeletextContext *ctx, int index, const PageLink *pl)
++{
++    Extension *ext = &ctx->magazines[0].extension;
++    const int w[3] = { pl->function, pl->pgno, pl->subno };
++    for (int k = 0; k < 3; k++) {
++        int word = (index - 10) * 3 + k;   /* 32-bit words after btt_link[9] */
++        unsigned v = w[k];
++        switch (word) {
++        case 0:  ctx->have_top = v; break;
++        case 1:  ext->designations = v; break;
++        case 2:  ext->charset_code[0] = v; break;
++        case 3:  ext->charset_code[1] = v; break;
++        case 4:  ext->def_screen_color = v; break;
++        case 5:  ext->def_row_color = v; break;
++        case 6:  ext->foreground_clut = v; break;
++        case 7:  ext->background_clut = v; break;
++        case 8:  ext->fallback.black_bg_substitution = v; break;
++        case 9:  ext->fallback.left_panel_columns = v; break;
++        case 10: ext->fallback.right_panel_columns = v; break;
++        default: AV_WL32(ext->drcs_clut + 4 * (word - 11), v); break;   /* words 11 ... 14 */
++        }
++    }
++}
++
++static void parse_btt(XmpTeletextContext *ctx, const uint8_t *raw, int packet)
++{
++    if (packet >= 1 && packet <= 20) {
++        int index = dec2bcdp[packet - 1];
++        for (int i = 0; i < 4; i++) {
++            for (int j = 0; j < 10; index++, j++) {
++                PageStat *ps = network_page_stat(ctx, 0x100 + index);
++                int code;
++                if ((code = unham8(*raw++)) < 0)
++                    break;
++                switch (code) {
++                case BTT_SUBTITLE:
++                    ps->page_type = VBI_SUBTITLE_PAGE;
++                    cache_get_page(ctx, index + 0x100, 0, 0);   /* libzvbi's language lookup: orders the cache */
++                    break;
++                case BTT_PROGR_INDEX_S:
++                case BTT_PROGR_INDEX_M:
++                    ps->page_type = VBI_PROGR_SCHEDULE;
++                    break;
++                case BTT_BLOCK_S:
++                case BTT_BLOCK_M:
++                    ps->page_type = VBI_TOP_BLOCK;
++                    break;
++                case BTT_GROUP_S:
++                case BTT_GROUP_M:
++                    ps->page_type = VBI_TOP_GROUP;
++                    break;
++                case 8: case 9: case 10: case 11:
++                    ps->page_type = VBI_NORMAL_PAGE;
++                    break;
++                default:
++                    ps->page_type = VBI_NO_PAGE;
++                    continue;
++                }
++                switch (code) {
++                case BTT_PROGR_INDEX_M:
++                case BTT_BLOCK_M:
++                case BTT_GROUP_M:
++                case BTT_NORMAL_M:
++                    break;
++                default:
++                    ps->subcode = 0;
++                    break;
++                }
++            }
++            index += ((index & 0xFF) == 0x9A) ? 0x66 : 0x06;
++        }
++    } else if (packet >= 21 && packet <= 23) {
++        ctx->have_top = 1;
++        for (int i = 0; i < 5; raw += 8, i++) {
++            int index = (packet - 21) * 5 + i;
++            PageLink link, *pl = index < 10 ? &ctx->btt_link[index] : &link;
++            if (index >= 10)
++                link = (PageLink){ 0 };
++            if (!unham_top_page_link(pl, raw))
++                continue;
++            if (index >= 10)
++                btt_link_spill(ctx, index, pl);
++            switch (pl->function) {
++            case PAGE_FUNCTION_MPT:
++            case PAGE_FUNCTION_AIT:
++            case PAGE_FUNCTION_MPT_EX: {
++                PageStat *ps = network_page_stat(ctx, pl->pgno);
++                ps->page_type = VBI_TOP_PAGE;
++                ps->subcode = 0;
++                break;
++            }
++            }
++        }
++    }
++}
++
++static int parse_ait(CachePage *vtp, const uint8_t *raw, int packet)
++{
++    AitTitle *ait;
++    int n;
++
++    if (packet < 1 || packet > 23)
++        return 1;
++    ait = &vtp->data.ait.title[(packet - 1) * 2];
++    if (unham_top_page_link(&ait[0].link, raw + 0))
++        for (int i = 0; i < 12; i++)
++            if ((n = unpar8(raw[i + 8])) >= 0)
++                ait[0].text[i] = n;
++    if (unham_top_page_link(&ait[1].link, raw + 20))
++        for (int i = 0; i < 12; i++)
++            if ((n = unpar8(raw[i + 28])) >= 0)
++                ait[1].text[i] = n;
++    return 1;
++}
++
++static int parse_mpt(XmpTeletextContext *ctx, const uint8_t *raw, int packet)
++{
++    if (packet >= 1 && packet <= 20) {
++        int index = dec2bcdp[packet - 1], n;
++        for (int i = 0; i < 4; i++) {
++            for (int j = 0; j < 10; index++, j++)
++                if ((n = unham8(*raw++)) >= 0) {
++                    PageStat *ps = network_page_stat(ctx, 0x100 + index);
++                    int code = ps->page_type, subc = ps->subcode;
++                    if (n > 9)
++                        n = 0xFFFE;
++                    if (code != VBI_NO_PAGE && code != VBI_UNKNOWN_PAGE && (subc >= 0xFFFF || n > subc))
++                        ps->subcode = n;
++                }
++            index += ((index & 0xFF) == 0x9A) ? 0x66 : 0x06;
++        }
++    }
++    return 1;
++}
++
++static int parse_mpt_ex(XmpTeletextContext *ctx, const uint8_t *raw, int packet)
++{
++    if (packet >= 1 && packet <= 23) {
++        for (int i = 0; i < 5; raw += 8, i++) {
++            PageLink p;
++            PageStat *ps;
++            int code, subc;
++            if (!unham_top_page_link(&p, raw))
++                continue;
++            if (p.pgno < 0x100)
++                break;
++            else if (p.pgno > 0x8FF || p.subno < 1)
++                continue;
++            ps = network_page_stat(ctx, p.pgno);
++            code = ps->page_type;
++            subc = ps->subcode;
++            if (code != VBI_NO_PAGE && code != VBI_UNKNOWN_PAGE && (p.subno > subc || subc >= 0xFFFE))
++                ps->subcode = p.subno;
++        }
++    }
++    return 1;
++}
++
++/* vbi_convert_page: a page of unknown function turned into the one a link or the page type tells; cached = the copy
++ * in the cache is replaced (the converted page returned: vtp is no longer valid), else vtp itself is converted */
++static CachePage *convert_page(XmpTeletextContext *ctx, CachePage *vtp, int cached, int new_function)
++{
++    CachePage *page;
++    CachePage *ret = NULL;
++
++    if (vtp->function != PAGE_FUNCTION_UNKNOWN)
++        return NULL;
++    if (new_function == PAGE_FUNCTION_LOP) {
++        vtp->function = new_function;
++        return vtp;
++    }
++    if (!(page = av_mallocz(sizeof(*page)))) {
++        ctx->handler_ret = AVERROR(ENOMEM);
++        return NULL;
++    }
++    memcpy(page, vtp, offsetof(CachePage, data) + sizeof(vtp->data.unknown));
++
++    switch (new_function) {
++    case PAGE_FUNCTION_GPOP:
++    case PAGE_FUNCTION_POP:
++        memset(&page->data.pop, 0xFF, sizeof(page->data.pop));
++        for (int i = 1; i <= 25; i++)
++            if (vtp->lop_packets & (1u << i))
++                if (!parse_pop(page, vtp->data.unknown.raw[i], i))
++                    goto done;
++        if (vtp->x26_designations)
++            memcpy(pop_triplet(&page->data.pop, 23 * 13), vtp->data.enh_lop.enh, 16 * 13 * sizeof(Triplet));
++        break;
++    case PAGE_FUNCTION_GDRCS:
++    case PAGE_FUNCTION_DRCS:
++        memmove(&page->data.drcs.lop, &vtp->data.unknown, sizeof(page->data.drcs.lop));
++        memset(page->data.drcs.mode, 0, sizeof(page->data.drcs.mode));
++        page->lop_packets = vtp->lop_packets;
++        if (!convert_drcs(page, vtp->data.unknown.raw[1]))
++            goto done;
++        break;
++    case PAGE_FUNCTION_AIT:
++        memset(&page->data.ait, 0, sizeof(page->data.ait));
++        for (int i = 1; i <= 23; i++)
++            if (vtp->lop_packets & (1u << i))
++                if (!parse_ait(page, vtp->data.unknown.raw[i], i))
++                    goto done;
++        break;
++    case PAGE_FUNCTION_MPT:
++        for (int i = 1; i <= 20; i++)
++            if (vtp->lop_packets & (1u << i))
++                if (!parse_mpt(ctx, vtp->data.unknown.raw[i], i))
++                    goto done;
++        break;
++    case PAGE_FUNCTION_MPT_EX:
++        for (int i = 1; i <= 20; i++)
++            if (vtp->lop_packets & (1u << i))
++                if (!parse_mpt_ex(ctx, vtp->data.unknown.raw[i], i))
++                    goto done;
++        break;
++    default:
++        goto done;
++    }
++    page->function = new_function;
++    if (cached) {
++        ret = cache_put_page(ctx, page);
++    } else {
++        CachePage *next = vtp->next;
++        size_t size = page_data_size(page);
++        memcpy(vtp, page, offsetof(CachePage, data));
++        memcpy(&vtp->data, &page->data, size);
++        vtp->next = next;
++        ret = vtp;
++    }
++done:
++    av_free(page);
++    return ret;
++}
++
++/* ── packets 27, 28, 29, 8/30 (packet.c) ─────────────────────────────────────────────────────────────────────────── */
++
++static int parse_27(const uint8_t *p, CachePage *cvtp, int mag0)
++{
++    int designation, control;
++
++    if (cvtp->function == PAGE_FUNCTION_DISCARD)
++        return 1;
++    if ((designation = unham8(*p)) < 0)
++        return 0;
++    switch (designation) {
++    case 0:
++        if ((control = unham8(p[37])) < 0)
++            return 0;
++        cvtp->data.unknown.have_flof = control >> 3;   /* display row 24 */
++        /* fall through */
++    case 1: case 2: case 3:
++        p++;
++        for (int i = 0; i <= 5; p += 6, i++)
++            unham_page_link(cvtp->data.unknown.link + designation * 6 + i, p, mag0);
++        break;
++    case 4: case 5:
++        p++;
++        for (int i = 0; i <= 5; p += 6, i++) {
++            int t1 = unham24p(p + 0), t2 = unham24p(p + 3), m;
++            PageLink *l = &cvtp->data.unknown.link[designation * 6 + i];
++            if ((t1 | t2) < 0)
++                return 0;
++            l->function = t1 & 3;
++            m = ((t1 >> 12) & 0x7) ^ mag0;
++            l->pgno = (m ? m : 8) * 256 + ((t1 >> 11) & 0x0F0) + ((t1 >> 7) & 0x00F);
++            l->subno = (t2 >> 3) & 0xFFFF;
++        }
++        break;
++    }
++    return 1;
++}
++
++typedef struct BitStream { const int *triplet; unsigned buffer, left; } BitStream;
++
++static unsigned get_bits(BitStream *bs, unsigned count)
++{
++    unsigned r = bs->buffer;
++    int n = count - bs->left;
++    if (n > 0) {
++        bs->buffer = *(bs->triplet)++;
++        r |= bs->buffer << bs->left;
++        bs->left = 18 - n;
++    } else {
++        n = count;
++        bs->left -= count;
++    }
++    bs->buffer >>= n;
++    return r & ((1UL << count) - 1);
++}
++
++static int parse_28_29(XmpTeletextContext *ctx, const uint8_t *p, CachePage *cvtp, int mag8, int packet)
++{
++    int designation, function, triplets[13], err = 0;
++    BitStream bs;
++    Extension *ext;
++
++    if ((designation = unham8(*p)) < 0)
++        return 0;
++    p++;
++    for (int i = 0; i < 13; p += 3, i++)
++        err |= triplets[i] = unham24p(p);
++    bs.triplet = triplets;
++    bs.buffer = 0;
++    bs.left = 0;
++
++    switch (designation) {
++    case 0:   /* X/28/0, M/29/0 Level 2.5 */
++    case 4: { /* X/28/4, M/29/4 Level 3.5 */
++        int j;
++        if (err < 0)
++            return 0;
++        function = get_bits(&bs, 4);
++        get_bits(&bs, 3);                 /* page coding ignored */
++        if (function != PAGE_FUNCTION_LOP && packet == 28) {
++            if (cvtp->function != PAGE_FUNCTION_UNKNOWN && cvtp->function != function)
++                return 0;
++        }
++        if (function != PAGE_FUNCTION_LOP)
++            return 0;
++        ext = &network_magazine(ctx, mag8 * 0x100)->extension;
++        if (packet == 28) {
++            if (!cvtp->data.ext_lop.ext.designations)
++                cvtp->data.ext_lop.ext = *ext;
++            cvtp->x28_designations |= 1u << designation;
++            ext = &cvtp->data.ext_lop.ext;
++        }
++        if (designation == 4 && (ext->designations & (1 << 0))) {
++            get_bits(&bs, 14 + 2 + 1 + 4);
++        } else {
++            int left_panel, right_panel;
++            unsigned left_columns;
++            ext->charset_code[0] = get_bits(&bs, 7);
++            ext->charset_code[1] = get_bits(&bs, 7);
++            left_panel = get_bits(&bs, 1);
++            right_panel = get_bits(&bs, 1);
++            get_bits(&bs, 1);
++            left_columns = get_bits(&bs, 4);
++            if (left_panel && 0 == left_columns)
++                left_columns = 16;
++            ext->fallback.left_panel_columns = left_columns & -left_panel;
++            ext->fallback.right_panel_columns = (16 - left_columns) & -right_panel;
++        }
++        j = (designation == 4) ? 16 : 32;
++        for (int i = j - 16; i < j; i++) {
++            uint32_t col = get_bits(&bs, 12);
++            if (i == 8)                   /* transparent */
++                continue;
++            col = VBI_RGBA((col >> 0) & 15, (col >> 4) & 15, (col >> 8) & 15);
++            ext->color_map[i] = col | (col << 4);
++        }
++        if (designation == 4 && (ext->designations & (1 << 0))) {
++            get_bits(&bs, 10 + 1 + 3);
++        } else {
++            int i;
++            ext->def_screen_color = get_bits(&bs, 5);
++            ext->def_row_color = get_bits(&bs, 5);
++            ext->fallback.black_bg_substitution = get_bits(&bs, 1);
++            i = get_bits(&bs, 3);         /* colour table remapping */
++            ext->foreground_clut = "\00\00\00\10\10\20\20\20"[i];
++            ext->background_clut = "\00\10\20\10\20\10\20\30"[i];
++        }
++        ext->designations |= 1u << designation;
++        return 0;
++    }
++    case 1:   /* X/28/1, M/29/1 Level 3.5 DRCS CLUT */
++        ext = &network_magazine(ctx, mag8 * 0x100)->extension;
++        if (packet == 28) {
++            if (!cvtp->data.ext_lop.ext.designations)
++                cvtp->data.ext_lop.ext = *ext;
++            cvtp->x28_designations |= 1u << designation;
++            ext = &cvtp->data.ext_lop.ext;
++        }
++        ++bs.triplet;
++        for (int i = 0; i < 8; i++)
++            ext->drcs_clut[i + 2] = ff_reverse[get_bits(&bs, 5)] >> 3;
++        for (int i = 0; i < 32; i++)
++            ext->drcs_clut[i + 10] = ff_reverse[get_bits(&bs, 5)] >> 3;
++        ext->designations |= 1 << 1;
++        return 0;
++    case 3:   /* X/28/3 Level 2.5, 3.5 DRCS download page */
++        if (packet == 29)
++            break;
++        if (err < 0)
++            return 0;
++        function = get_bits(&bs, 4);
++        get_bits(&bs, 3);
++        if (function != PAGE_FUNCTION_GDRCS && function != PAGE_FUNCTION_DRCS)
++            return 0;
++        if (cvtp->function == PAGE_FUNCTION_UNKNOWN) {
++            cvtp->function = function;    /* drcs.lop and unknown share their place: nothing to move */
++        } else if (cvtp->function != function) {
++            cvtp->function = PAGE_FUNCTION_DISCARD;
++            return 0;
++        }
++        get_bits(&bs, 11);
++        for (int i = 0; i < 48; i++)
++            cvtp->data.drcs.mode[i] = get_bits(&bs, 4);
++        break;
++    default:
++        break;
++    }
++    return 1;
++}
++
++/* 8/30: only the initial page is taken (libzvbi_teletext asks libzvbi for page events alone) */
++static int parse_8_30(XmpTeletextContext *ctx, const uint8_t *buffer)
++{
++    const uint8_t *p = buffer + 2;
++    int designation;
++
++    if ((designation = unham8(*p)) < 0)
++        return 0;
++    if (designation > 4)
++        return 1;
++    if (!unham_page_link(&ctx->initial_page, p + 1, 0))
++        return 0;
++    if ((ctx->initial_page.pgno & 0xFF) == 0xFF) {
++        ctx->initial_page.pgno = 0x100;
++        ctx->initial_page.subno = VBI_ANY_SUBNO;
++    }
++    return 1;
++}
++
++/* ── the page formatting (teletext.c) ─────────────────────────────────────────────────────────────────────────────── */
++
++#define VALID_CHARACTER_SET(n) ((unsigned)(n) < 88 && font_descriptors[(unsigned)(n)].G0)
++#define IS_GFX(u) ((u) >= 0xEE00 && (u) <= 0xEFFF)
++
++static int lang_designation(const char *lang);
++
++/* character_set_designation, with txt_lang: a page whose magazine designates no character set (no M/29/0 or /4, no
++ * X/28) takes the region of its language when no txt_default_region is given */
++static void character_set_designation(XmpTeletextContext *ctx, const FontDescr **font, const Extension *ext,
++                                      const CachePage *vtp, int ext_is_magazine)
++{
++    for (int i = 0; i < 2; i++) {
++        unsigned charset_code = ext->charset_code[i];
++        font[i] = font_descriptors + 0;
++        if (i == 0 && ext_is_magazine && !(ext->designations & 0x11) && ctx->default_region < 0) {
++            int key = vtp->pgno & 0x7FF, e = ctx->page_lang[key] >= 0 ? ctx->page_lang[key] : ctx->nb_langs ? 0 : -1;
++            int d = e >= 0 ? lang_designation(ctx->langs[e]) : -1;
++            if (d >= 0)
++                charset_code = d;
++        }
++        if (VALID_CHARACTER_SET(charset_code))
++            font[i] = font_descriptors + charset_code;
++        charset_code = (charset_code & ~7u) + vtp->national;
++        if (VALID_CHARACTER_SET(charset_code))
++            font[i] = font_descriptors + charset_code;
++    }
++}
++
++static void screen_color(VbiPage *pg, unsigned flags, int color)
++{
++    pg->screen_color = color;
++    if (color == VBI_TRANSPARENT_BLACK || (flags & (C5_NEWSFLASH | C6_SUBTITLE)))
++        pg->screen_opacity = VBI_TRANSPARENT_SPACE;
++    else
++        pg->screen_opacity = VBI_OPAQUE;
++}
++
++/* A MOT link by level (0 Level 2.5, 1 Level 3.5) and index. The index is -1 for a page the MOT never named
++ * (ttx_magazine_init sets the look-up tables to -1) and libzvbi then reads the entry before: pop_link[1][-1] is
++ * pop_link[0][7], pop_link[0][-1] the last 32 bytes of drcs_lut[], drcs_link[1][-1] drcs_link[0][7] and
++ * drcs_link[0][-1] the last word of pop_link[1][7] — struct ttx_magazine's own order, kept here. */
++static PopLink pop_link_at(const Magazine *mag, int level, int i)
++{
++    int flat = level * 8 + i;
++    PopLink l;
++    const uint8_t *b = (const uint8_t *)mag->drcs_lut + 0x100 - 32;
++
++    if (flat >= 0)
++        return (&mag->pop_link[0][0])[flat];
++    l.pgno = AV_RL32(b + 0);
++    l.fallback.black_bg_substitution = AV_RL32(b + 4);
++    l.fallback.left_panel_columns = AV_RL32(b + 8);
++    l.fallback.right_panel_columns = AV_RL32(b + 12);
++    l.default_obj[0].type = AV_RL32(b + 16);
++    l.default_obj[0].address = AV_RL32(b + 20);
++    l.default_obj[1].type = AV_RL32(b + 24);
++    l.default_obj[1].address = AV_RL32(b + 28);
++    return l;
++}
++
++static int drcs_link_at(const Magazine *mag, int level, int i)
++{
++    int flat = level * 8 + i;
++    return flat >= 0 ? (&mag->drcs_link[0][0])[flat] : mag->pop_link[1][7].default_obj[1].address;
++}
++
++/* resolve_obj_address: the object's first triplet on its (G)POP page (its cached copy converted to the function the
++ * link asks for, when still unknown); *src = the page holding it */
++static Triplet *resolve_obj_address(XmpTeletextContext *ctx, CachePage **src, int type, int pgno, int address,
++                                    int function, int *remaining)
++{
++    int s1 = address & 15, packet = (address >> 7) & 3, i = ((address >> 5) & 3) * 3 + type;
++    unsigned pointer;
++    CachePage *vtp;
++    Triplet *trip;
++
++    if (!(vtp = cache_get_page(ctx, pgno, s1, 0x000F))) {
++        av_log(ctx, AV_LOG_TRACE, "object page %03x/%04x not cached\n", pgno, s1);
++        return NULL;
++    }
++    if (vtp->function == PAGE_FUNCTION_UNKNOWN) {
++        if (!(vtp = convert_page(ctx, vtp, 1, function))) {
++            av_log(ctx, AV_LOG_TRACE, "no g/pop page or hamming error\n");
++            return NULL;
++        }
++    } else if (vtp->function == PAGE_FUNCTION_POP) {
++        vtp->function = function;
++    } else if (vtp->function != function) {
++        av_log(ctx, AV_LOG_TRACE, "object page wrong function %d, expected %d\n", vtp->function, function);
++        return NULL;
++    }
++    pointer = pop_pointer(&vtp->data.pop, packet * 24 + i * 2 + ((address >> 4) & 1));
++    if (pointer > 506) {
++        av_log(ctx, AV_LOG_TRACE, "object pointer out of bounds (%u)\n", pointer);
++        return NULL;
++    }
++    trip = pop_triplet(&vtp->data.pop, pointer);
++    *remaining = POP_TRIPLETS - (pointer + 1);
++    address ^= trip->address << 7;
++    address ^= trip->data;
++    if (trip->mode != (type + 0x14) || (address & 0x1FF)) {
++        av_log(ctx, AV_LOG_TRACE, "no object definition\n");
++        return NULL;
++    }
++    *src = vtp;
++    return trip + 1;
++}
++
++typedef struct EnhanceState {
++    const CachePage *vtp;
++    int      type;
++    VbiChar  ac, mac, *acp;
++    unsigned mac_unicode;                 /* vbi_char's 16-bit unicode as a mask: set = ~0 */
++    int      inv_row, inv_column;
++    int      active_row, active_column;
++    int      row_color, next_row_color;
++    int      row_color_transparent;
++    int      invert;
++} EnhanceState;
++
++/* the mask vbi_char (es->mac) as libzvbi uses it: a field is "set" when non-zero (libzvbi stores ~0) */
++#define MASK_ON(f) ((f) = 0xFF)
++
++static void enhance_flush(EnhanceState *es, int column)
++{
++    int row = es->inv_row + es->active_row;
++
++    if (row >= ROWS)
++        return;
++    if (es->type == OBJECT_TYPE_PASSIVE && !es->mac_unicode) {
++        es->active_column = column;
++        return;
++    }
++    for (int i = es->inv_column + es->active_column; i < es->inv_column + column;) {
++        VbiChar c;
++
++        if (i > 39)
++            break;
++        c = es->acp[i];
++        if (es->mac.underline) {
++            int u = es->ac.underline;
++            if (!es->mac_unicode)
++                es->ac.unicode = c.unicode;
++            if (IS_GFX(es->ac.unicode) && es->ac.unicode < 0xEF00) {   /* G1 block mosaic character */
++                if (u)
++                    es->ac.unicode &= ~0x20;   /* separated */
++                else
++                    es->ac.unicode |= 0x20;    /* contiguous */
++                es->mac_unicode = ~0u;
++                u = 0;
++            }
++            c.underline = u;
++        }
++        if (es->mac.foreground)
++            c.foreground = (es->ac.foreground != VBI_TRANSPARENT_BLACK) ? es->ac.foreground :
++                           (es->row_color_transparent) ? VBI_TRANSPARENT_BLACK : es->row_color;
++        if (es->mac.background)
++            c.background = (es->ac.background != VBI_TRANSPARENT_BLACK) ? es->ac.background :
++                           (es->row_color_transparent) ? VBI_TRANSPARENT_BLACK : es->row_color;
++        if (es->invert) {
++            int t = c.foreground;
++            c.foreground = c.background;
++            c.background = t;
++        }
++        if (es->mac.opacity)
++            c.opacity = es->ac.opacity;
++        if (es->mac.flash)
++            c.flash = es->ac.flash;
++        if (es->mac.conceal)
++            c.conceal = es->ac.conceal;
++        if (es->mac_unicode) {
++            c.unicode = es->ac.unicode;
++            es->mac_unicode = 0;
++            if (es->mac.size)
++                c.size = es->ac.size;
++            else if (c.size > VBI_DOUBLE_SIZE)
++                c.size = VBI_NORMAL_SIZE;
++        }
++        es->acp[i] = c;
++        if (es->type == OBJECT_TYPE_PASSIVE)
++            break;
++        i++;
++        if (es->type != OBJECT_TYPE_PASSIVE && es->type != OBJECT_TYPE_ADAPTIVE) {
++            int raw = (row == 0 && i < 9) ? 0x20 : unpar8(es->vtp->data.lop.raw[row][i - 1]);
++
++            /* set-after spacing attributes cancelling non-spacing */
++            switch (raw) {
++            case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
++            case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
++                es->mac.foreground = 0;
++                es->mac.conceal = 0;
++                break;
++            case 0x08:
++                es->mac.flash = 0;
++                break;
++            case 0x0A:
++            case 0x0B:
++                if (i < COLUMNS && unpar8(es->vtp->data.lop.raw[row][i]) == raw)
++                    es->mac.opacity = 0;
++                break;
++            case 0x0D:
++            case 0x0E:
++            case 0x0F:
++                es->mac.size = 0;
++                break;
++            }
++            if (i > 39)
++                break;
++            raw = (row == 0 && i < 8) ? 0x20 : unpar8(es->vtp->data.lop.raw[row][i]);
++
++            /* set-at spacing attributes cancelling non-spacing */
++            switch (raw) {
++            case 0x09:
++                es->mac.flash = 0;
++                break;
++            case 0x0C:
++                es->mac.size = 0;
++                break;
++            case 0x18:
++                es->mac.conceal = 0;
++                break;
++            case 0x1C:
++            case 0x1D:
++                es->mac.background = 0;
++                break;
++            }
++        }
++    }
++    es->active_column = column;
++}
++
++static void enhance_flush_row(EnhanceState *es)
++{
++    int column = (es->type == OBJECT_TYPE_PASSIVE || es->type == OBJECT_TYPE_ADAPTIVE) ? es->active_column + 1 : COLUMNS;
++
++    enhance_flush(es, column);
++    if (es->type != OBJECT_TYPE_PASSIVE) {
++        memset(&es->mac, 0, sizeof(es->mac));
++        es->mac_unicode = 0;
++    }
++}
++
++/* enhance: Level 2.5 / 3.5 enhancement data (X/26 of the page, or an object), libzvbi's interpreter; 0 = the page
++ * could not be enhanced (an object or DRCS page missing, invalid data) and is shown at Level 1 */
++static int enhance(XmpTeletextContext *ctx, Magazine *mag, const Extension *ext, VbiPage *pg, const CachePage *vtp,
++                   int type, const Triplet *p, int max_triplets, int inv_row, int inv_column, int header_only)
++{
++    EnhanceState es;
++    int offset_column = 0, offset_row = 0;
++    const FontDescr *font;
++    int drcs_s1[2];
++    int pdc_hr = 0;
++
++    es.vtp = vtp;
++    es.type = type;
++    es.inv_row = inv_row;
++    es.inv_column = inv_column;
++    es.active_column = 0;
++    es.active_row = 0;
++    es.acp = &pg->text[(inv_row + 0) * EXT_COLUMNS];
++    es.row_color = es.next_row_color = ext->def_row_color;
++    es.row_color_transparent = 0;
++    drcs_s1[0] = 0;                       /* global */
++    drcs_s1[1] = 0;                       /* normal */
++    memset(&es.ac, 0, sizeof(es.ac));
++    memset(&es.mac, 0, sizeof(es.mac));
++    es.mac_unicode = 0;
++    es.invert = 0;
++    if (type == OBJECT_TYPE_PASSIVE) {
++        es.ac.foreground = VBI_WHITE;
++        es.ac.background = VBI_BLACK;
++        es.ac.opacity = pg->page_opacity[1];
++        MASK_ON(es.mac.foreground);
++        MASK_ON(es.mac.background);
++        MASK_ON(es.mac.opacity);
++        MASK_ON(es.mac.size);
++        es.mac.underline = 1;
++        es.mac.conceal = 1;
++        es.mac.flash = 1;
++    }
++    font = pg->font[0];
++
++    for (; max_triplets > 0; p++, max_triplets--) {
++        if (p->address >= COLUMNS) {
++            /* row address triplets */
++            int s = p->data >> 5;
++            int row = (p->address - COLUMNS) ? (p->address - COLUMNS) : (ROWS - 1);
++            int column = 0;
++
++            if (pdc_hr) {
++                av_log(ctx, AV_LOG_TRACE, "enhancement: a row triplet after a PDC hour triplet\n");
++                return 0;
++            }
++            switch (p->mode) {
++            case 0x00:                    /* full screen colour */
++                if (s == 0 && type <= OBJECT_TYPE_ACTIVE)
++                    screen_color(pg, vtp->flags, p->data & 0x1F);
++                break;
++            case 0x07:                    /* address display row 0 */
++                if (p->address != 0x3F)
++                    break;
++                row = 0;
++                /* fall through */
++            case 0x01:                    /* full row colour */
++                es.row_color = es.next_row_color;
++                if (s == 0) {
++                    es.row_color = p->data & 0x1F;
++                    es.next_row_color = ext->def_row_color;
++                } else if (s == 3) {
++                    es.row_color = es.next_row_color = p->data & 0x1F;
++                }
++                goto set_active;
++            case 0x02: case 0x03:         /* reserved */
++                break;
++            case 0x04:                    /* set active position */
++                if (p->data >= COLUMNS)
++                    break;
++                column = p->data;
++                if (row > es.active_row)
++                    es.row_color = es.next_row_color;
++            set_active:
++                if (header_only && row > 0) {
++                    for (; max_triplets > 1; p++, max_triplets--)
++                        if (p[1].address >= COLUMNS) {
++                            if (p[1].mode == 0x07)
++                                break;
++                            else if ((unsigned)p[1].mode >= 0x1F)
++                                goto terminate;
++                        }
++                    break;
++                }
++                if (row > es.active_row)
++                    enhance_flush_row(&es);
++                else
++                    enhance_flush(&es, es.active_column + 1);
++                es.active_row = row;
++                es.active_column = column;
++                es.acp = &pg->text[(es.inv_row + es.active_row) * EXT_COLUMNS];
++                break;
++            case 0x05: case 0x06:         /* reserved */
++                break;
++            case 0x08: case 0x09:         /* PDC: country of origin / month and day — no PDC table is asked for */
++                break;
++            case 0x0A:                    /* PDC: cursor row, announced starting time: nothing without a table */
++                break;
++            case 0x0B:                    /* PDC: cursor row, announced finishing time: libzvbi arms it all the same */
++                pdc_hr = p->mode;
++                break;
++            case 0x0C: case 0x0D:         /* PDC: local time offset, series */
++            case 0x0E: case 0x0F:         /* reserved */
++                break;
++            case 0x10:                    /* origin modifier */
++                if (p->data >= 72)
++                    break;
++                offset_column = p->data;
++                offset_row = p->address - COLUMNS;
++                break;
++            case 0x11: case 0x12: case 0x13: {   /* object invocation */
++                int source = (p->address >> 3) & 3;
++                int new_type = p->mode & 3;
++                CachePage *trip_cp = NULL;
++                const Triplet *trip;
++                int remaining_max_triplets = 0;
++
++                if (new_type <= type)
++                    break;                /* priority violation */
++                if (source == 0) {
++                    break;                /* illegal */
++                } else if (source == 1) { /* local */
++                    int designation = (p->data >> 4) + ((p->address & 1) << 4);
++                    int triplet = p->data & 15;
++                    if (type != LOCAL_ENHANCEMENT_DATA || triplet > 12)
++                        break;
++                    if (!(vtp->x26_designations & 1)) {
++                        av_log(ctx, AV_LOG_TRACE, "enhancement: local object, no packet %d\n", designation);
++                        return 0;
++                    }
++                    remaining_max_triplets = 16 * 13 - (designation * 13 + triplet);
++                    trip = remaining_max_triplets > 0 ? vtp->data.enh_lop.enh + designation * 13 + triplet : NULL;
++                } else {                  /* global / public */
++                    int function, pgno, i = 0;
++                    if (source == 3) {
++                        function = PAGE_FUNCTION_GPOP;
++                        pgno = vtp->data.lop.link[24].pgno;
++                        if (NO_PAGE(pgno)) {
++                            if (NO_PAGE(pgno = pop_link_at(mag, 1, 0).pgno))
++                                pgno = pop_link_at(mag, 0, 0).pgno;
++                        }
++                    } else {
++                        function = PAGE_FUNCTION_POP;
++                        pgno = vtp->data.lop.link[25].pgno;
++                        if (NO_PAGE(pgno)) {
++                            if ((i = mag->pop_lut[vtp->pgno & 0xFF]) == 0) {
++                                av_log(ctx, AV_LOG_TRACE, "enhancement: MOT pop_lut empty\n");
++                                return 0;
++                            }
++                            if (NO_PAGE(pgno = pop_link_at(mag, 1, i).pgno))
++                                pgno = pop_link_at(mag, 0, i).pgno;
++                        }
++                    }
++                    if (NO_PAGE(pgno)) {
++                        av_log(ctx, AV_LOG_TRACE, "enhancement: dead MOT link %d\n", i);
++                        return 0;
++                    }
++                    if (!(trip = resolve_obj_address(ctx, &trip_cp, new_type, pgno, (p->address << 7) + p->data,
++                                                     function, &remaining_max_triplets)))
++                        return 0;
++                }
++                row = es.inv_row + es.active_row;
++                column = es.inv_column + es.active_column;
++                if (remaining_max_triplets > 0 &&   /* none left: libzvbi's call runs no triplet */
++                    !enhance(ctx, mag, ext, pg, vtp, new_type, trip, remaining_max_triplets,
++                             row + offset_row, column + offset_column, header_only))
++                    return 0;
++                offset_row = 0;
++                offset_column = 0;
++                break;
++            }
++            case 0x14:                    /* reserved */
++                break;
++            case 0x15: case 0x16: case 0x17:   /* object definition */
++                enhance_flush_row(&es);
++                return 1;
++            case 0x18:                    /* drcs mode */
++                drcs_s1[p->data >> 6] = p->data & 15;
++                break;
++            case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E:   /* reserved */
++                break;
++            case 0x1F:                    /* termination marker */
++            default:
++            terminate:
++                enhance_flush_row(&es);
++                return 1;
++            }
++        } else {
++            /* column address triplets */
++            int s = p->data >> 5;
++            int column = p->address;
++            unsigned unicode;
++
++            switch (p->mode) {
++            case 0x00:                    /* foreground colour */
++                if (s == 0) {
++                    if (column > es.active_column)
++                        enhance_flush(&es, column);
++                    es.ac.foreground = p->data & 0x1F;
++                    MASK_ON(es.mac.foreground);
++                }
++                break;
++            case 0x01:                    /* G1 block mosaic character */
++                if (column > es.active_column)
++                    enhance_flush(&es, column);
++                if (p->data & 0x20) {
++                    unicode = 0xEE00 + p->data;   /* G1 contiguous */
++                    goto store;
++                } else if (p->data >= 0x40) {
++                    unicode = teletext_unicode(font->G0, NO_SUBSET, p->data);
++                    goto store;
++                }
++                break;
++            case 0x0B:                    /* G3 smooth mosaic or line drawing character */
++            case 0x02:
++                if (p->data >= 0x20) {
++                    if (column > es.active_column)
++                        enhance_flush(&es, column);
++                    unicode = 0xEF00 + p->data;
++                    goto store;
++                }
++                break;
++            case 0x03:                    /* background colour */
++                if (s == 0) {
++                    if (column > es.active_column)
++                        enhance_flush(&es, column);
++                    es.ac.background = p->data & 0x1F;
++                    MASK_ON(es.mac.background);
++                }
++                break;
++            case 0x04: case 0x05:         /* reserved */
++                break;
++            case 0x06:                    /* PDC: cursor column and minutes: nothing without a table */
++                break;
++            case 0x07:                    /* additional flash functions */
++                if (column > es.active_column)
++                    enhance_flush(&es, column);
++                es.ac.flash = !!(p->data & 3);
++                es.mac.flash = 1;
++                break;
++            case 0x08:                    /* modified G0 and G2 character set designation */
++                if (column > es.active_column)
++                    enhance_flush(&es, column);
++                if (VALID_CHARACTER_SET(p->data))
++                    font = font_descriptors + p->data;
++                else
++                    font = pg->font[0];
++                break;
++            case 0x09:                    /* G0 character */
++                if (p->data >= 0x20) {
++                    if (column > es.active_column)
++                        enhance_flush(&es, column);
++                    unicode = teletext_unicode(font->G0, NO_SUBSET, p->data);
++                    goto store;
++                }
++                break;
++            case 0x0A:                    /* reserved */
++                break;
++            case 0x0C:                    /* display attributes */
++                if (column > es.active_column)
++                    enhance_flush(&es, column);
++                es.ac.size = ((p->data & 0x40) ? VBI_DOUBLE_WIDTH : 0) + ((p->data & 1) ? VBI_DOUBLE_HEIGHT : 0);
++                MASK_ON(es.mac.size);
++                if (vtp->flags & (C5_NEWSFLASH | C6_SUBTITLE)) {
++                    es.ac.opacity = (p->data & 2) ? VBI_SEMI_TRANSPARENT : pg->page_opacity[1];
++                    MASK_ON(es.mac.opacity);
++                } else {
++                    es.row_color_transparent = p->data & 2;
++                }
++                es.ac.conceal = !!(p->data & 4);
++                es.mac.conceal = 1;
++                es.invert = p->data & 0x10;
++                es.ac.underline = !!(p->data & 0x20);
++                es.mac.underline = 1;
++                break;
++            case 0x0D: {                  /* drcs character invocation */
++                int normal = p->data >> 6, offset = p->data & 0x3F, function, pgno, page, i = 0;
++                CachePage *dvtp;
++
++                if (offset >= 48)
++                    break;
++                if (column > es.active_column)
++                    enhance_flush(&es, column);
++                page = normal * 16 + drcs_s1[normal];
++                if (!normal) {
++                    function = PAGE_FUNCTION_GDRCS;
++                    pgno = vtp->data.lop.link[26].pgno;
++                    if (NO_PAGE(pgno)) {
++                        if (NO_PAGE(pgno = drcs_link_at(mag, 1, 0)))
++                            pgno = drcs_link_at(mag, 0, 0);
++                    }
++                } else {
++                    function = PAGE_FUNCTION_DRCS;
++                    pgno = vtp->data.lop.link[25].pgno;
++                    if (NO_PAGE(pgno)) {
++                        if ((i = mag->drcs_lut[vtp->pgno & 0xFF]) == 0) {
++                            av_log(ctx, AV_LOG_TRACE, "enhancement: MOT drcs_lut empty\n");
++                            return 0;
++                        }
++                        if (NO_PAGE(pgno = drcs_link_at(mag, 1, i)))
++                            pgno = drcs_link_at(mag, 0, i);
++                    }
++                }
++                if (NO_PAGE(pgno)) {
++                    av_log(ctx, AV_LOG_TRACE, "enhancement: dead DRCS link %d\n", i);
++                    return 0;
++                }
++                if (!(dvtp = cache_get_page(ctx, pgno, drcs_s1[normal], 0x000F))) {
++                    av_log(ctx, AV_LOG_TRACE, "enhancement: DRCS page %03x/%04x not cached\n", pgno, drcs_s1[normal]);
++                    return 0;
++                }
++                if (dvtp->function == PAGE_FUNCTION_UNKNOWN) {
++                    if (!(dvtp = convert_page(ctx, dvtp, 1, function)))
++                        return 0;
++                } else if (dvtp->function == PAGE_FUNCTION_DRCS) {
++                    dvtp->function = function;
++                } else if (dvtp->function != function) {
++                    return 0;
++                }
++                if (dvtp->data.drcs.invalid & (1ULL << offset)) {
++                    av_log(ctx, AV_LOG_TRACE, "enhancement: invalid DRCS %d\n", offset);
++                    return 0;
++                }
++                unicode = 0xF000 + (page << 6) + offset;
++                goto store;
++            }
++            case 0x0E: {                  /* font style */
++                int italic, bold, proportional, col, row, count;
++                VbiChar *acp;
++
++                row = es.inv_row + es.active_row;
++                count = (p->data >> 4) + 1;
++                acp = &pg->text[row * EXT_COLUMNS];
++                proportional = (p->data >> 0) & 1;
++                bold = (p->data >> 1) & 1;
++                italic = (p->data >> 2) & 1;
++                while (row < ROWS && count > 0) {
++                    for (col = inv_column + column; col < COLUMNS; col++) {
++                        acp[col].italic = italic;
++                        acp[col].bold = bold;
++                        acp[col].proportional = proportional;
++                    }
++                    acp += EXT_COLUMNS;
++                    row++;
++                    count--;
++                }
++                break;
++            }
++            case 0x0F:                    /* G2 character */
++                if (p->data >= 0x20) {
++                    if (column > es.active_column)
++                        enhance_flush(&es, column);
++                    unicode = teletext_unicode(font->G2, NO_SUBSET, p->data);
++                    goto store;
++                }
++                break;
++            default:                      /* 0x10 ... 0x1F: characters including diacritical marks */
++                if (p->data >= 0x20) {
++                    if (column > es.active_column)
++                        enhance_flush(&es, column);
++                    unicode = composed_unicode(p->mode - 0x10, p->data);
++            store:
++                    es.ac.unicode = unicode;
++                    es.mac_unicode = ~0u;
++                }
++                break;
++            }
++        }
++    }
++    return 1;
++}
++
++static void post_enhance(VbiPage *pg, int display_rows)
++{
++    int last_row = FFMIN(display_rows, ROWS) - 2;
++    VbiChar ac, *acp = pg->text;
++
++    for (int row = 0; row <= last_row; row++) {
++        for (int column = 0; column < COLUMNS; acp++, column++) {
++            if (acp->opacity == VBI_TRANSPARENT_SPACE ||
++                (acp->foreground == VBI_TRANSPARENT_BLACK && acp->background == VBI_TRANSPARENT_BLACK)) {
++                acp->opacity = VBI_TRANSPARENT_SPACE;
++                acp->unicode = 0x0020;
++            } else if (acp->background == VBI_TRANSPARENT_BLACK) {
++                acp->opacity = VBI_SEMI_TRANSPARENT;
++            }
++            switch (acp->size) {
++            case VBI_NORMAL_SIZE:
++                if (row < last_row &&
++                    (acp[EXT_COLUMNS].size == VBI_DOUBLE_HEIGHT2 || acp[EXT_COLUMNS].size == VBI_DOUBLE_SIZE2)) {
++                    acp[EXT_COLUMNS].unicode = 0x0020;
++                    acp[EXT_COLUMNS].size = VBI_NORMAL_SIZE;
++                }
++                if (column < 39 && (acp[1].size == VBI_OVER_TOP || acp[1].size == VBI_OVER_BOTTOM)) {
++                    acp[1].unicode = 0x0020;
++                    acp[1].size = VBI_NORMAL_SIZE;
++                }
++                break;
++            case VBI_DOUBLE_HEIGHT:
++                if (row < last_row) {
++                    ac = acp[0];
++                    ac.size = VBI_DOUBLE_HEIGHT2;
++                    acp[EXT_COLUMNS] = ac;
++                }
++                break;
++            case VBI_DOUBLE_SIZE:
++                if (row < last_row) {
++                    ac = acp[0];
++                    ac.size = VBI_DOUBLE_SIZE2;
++                    acp[EXT_COLUMNS] = ac;
++                    ac.size = VBI_OVER_BOTTOM;
++                    acp[EXT_COLUMNS + 1] = ac;
++                }
++                /* fall through */
++            case VBI_DOUBLE_WIDTH:
++                if (column < 39) {
++                    ac = acp[0];
++                    ac.size = VBI_OVER_TOP;
++                    acp[1] = ac;
++                }
++                break;
++            default:
++                break;
++            }
++        }
++        acp += EXT_COLUMNS - COLUMNS;
++    }
++}
++
++static int default_object_invocation(XmpTeletextContext *ctx, Magazine *mag, const Extension *ext, VbiPage *pg,
++                                     const CachePage *vtp, int header_only)
++{
++    PopLink link;
++    const PopLink *pop = &link;
++    int i, order;
++
++    if (!(i = mag->pop_lut[vtp->pgno & 0xFF]))
++        return 0;                         /* no link (yet) */
++    link = pop_link_at(mag, 1, i);
++    if (NO_PAGE(pop->pgno)) {
++        link = pop_link_at(mag, 0, i);
++        if (NO_PAGE(pop->pgno))
++            return 0;
++    }
++    order = pop->default_obj[0].type > pop->default_obj[1].type;
++    for (i = 0; i < 2; i++) {
++        int type = pop->default_obj[i ^ order].type, remaining_max_triplets;
++        CachePage *trip_cp = NULL;
++        const Triplet *trip;
++
++        if (type == OBJECT_TYPE_NONE)
++            continue;
++        if (!(trip = resolve_obj_address(ctx, &trip_cp, type, pop->pgno, pop->default_obj[i ^ order].address,
++                                         PAGE_FUNCTION_POP, &remaining_max_triplets)))
++            return 0;
++        if (!enhance(ctx, mag, ext, pg, vtp, type, trip, remaining_max_triplets, 0, 0, header_only))
++            return 0;
++    }
++    return 1;
++}
++
++/* ── the navigation row: FLOF and TOP (teletext.c) ──────────────────────────────────────────────────────────────── */
++
++static const int flof_link_col[4] = { VBI_RED, VBI_GREEN, VBI_YELLOW, VBI_CYAN };
++
++static void flof_navigation_bar(VbiPage *pg, const CachePage *vtp)
++{
++    VbiChar ac;
++
++    memset(&ac, 0, sizeof(ac));
++    ac.foreground = VBI_WHITE;
++    ac.background = VBI_BLACK;
++    ac.opacity = pg->page_opacity[1];
++    ac.unicode = 0x0020;
++    for (int i = 0; i < EXT_COLUMNS; i++)
++        pg->text[LAST_ROW + i] = ac;
++    ac.link = 1;
++    for (int i = 0; i < 4; i++) {
++        int ii = i * 10 + 3;
++        for (int k = 0; k < 3; k++) {
++            int n = ((vtp->data.lop.link[i].pgno >> ((2 - k) * 4)) & 15) + '0';
++            if (n > '9')
++                n += 'A' - '9';
++            ac.unicode = n;
++            ac.foreground = flof_link_col[i];
++            pg->text[LAST_ROW + ii + k] = ac;
++        }
++        pg->nav_link[i].pgno = vtp->data.lop.link[i].pgno;
++        pg->nav_link[i].subno = vtp->data.lop.link[i].subno;
++    }
++}
++
++static int top_label(XmpTeletextContext *ctx, VbiPage *pg, const FontDescr *font, int index, int pgno, int foreground,
++                     int ff)
++{
++    int column = index * 13 + 1;
++    VbiChar *acp = &pg->text[LAST_ROW + column];
++
++    for (int i = 0; i < 8; i++)
++        if (ctx->btt_link[i].function == PAGE_FUNCTION_AIT) {
++            CachePage *vtp = cache_get_page(ctx, ctx->btt_link[i].pgno, ctx->btt_link[i].subno, 0x3f7f);
++            AitTitle *ait;
++            int j, k;
++
++            if (!vtp || vtp->function != PAGE_FUNCTION_AIT)
++                continue;
++            for (ait = vtp->data.ait.title, j = 0; j < 46; ait++, j++) {
++                if (ait->link.pgno == pgno) {
++                    pg->nav_link[index].pgno = pgno;
++                    pg->nav_link[index].subno = VBI_ANY_SUBNO;
++                    for (k = 11; k >= 0; k--)
++                        if (ait->text[k] > 0x20)
++                            break;
++                    if (ff && (k <= (11 - ff))) {
++                        acp += (11 - ff - k) >> 1;
++                        column += (11 - ff - k) >> 1;
++                        acp[k + 1].link = 1;
++                        acp[k + 2].unicode = 0x003E;
++                        acp[k + 2].foreground = foreground;
++                        acp[k + 2].link = 1;
++                        if (ff > 1) {
++                            acp[k + 3].unicode = 0x003E;
++                            acp[k + 3].foreground = foreground;
++                            acp[k + 3].link = 1;
++                        }
++                    } else {
++                        acp += (11 - k) >> 1;
++                        column += (11 - k) >> 1;
++                    }
++                    for (; k >= 0; k--) {
++                        acp[k].unicode = teletext_unicode(font->G0, font->subset, (ait->text[k] < 0x20) ? 0x20 : ait->text[k]);
++                        acp[k].foreground = foreground;
++                        acp[k].link = 1;
++                    }
++                    return 1;
++                }
++            }
++        }
++    return 0;
++}
++
++static int add_modulo(int pgno, int incr) { return ((pgno - 0x100 + incr) & 0x7FF) + 0x100; }
++
++static void top_navigation_bar(XmpTeletextContext *ctx, VbiPage *pg, const CachePage *vtp)
++{
++    VbiChar ac;
++    int pgno1, i, got;
++
++    memset(&ac, 0, sizeof(ac));
++    ac.foreground = 32 + VBI_WHITE;
++    ac.background = 32 + VBI_BLACK;
++    ac.opacity = pg->page_opacity[1];
++    ac.unicode = 0x0020;
++    for (i = 0; i < EXT_COLUMNS; i++)
++        pg->text[LAST_ROW + i] = ac;
++    if (pg->page_opacity[1] != VBI_OPAQUE)
++        return;
++    pgno1 = add_modulo(vtp->pgno, 1);
++    for (i = vtp->pgno; i != pgno1; i = add_modulo(i, -1)) {
++        PageStat *ps = network_page_stat(ctx, i);
++        if (ps->page_type == VBI_TOP_BLOCK || ps->page_type == VBI_TOP_GROUP) {
++            top_label(ctx, pg, pg->font[0], 0, i, 32 + VBI_WHITE, 0);
++            break;
++        }
++    }
++    for (i = pgno1, got = 0; i != vtp->pgno; i = add_modulo(i, 1)) {
++        PageStat *ps = network_page_stat(ctx, i);
++        switch (ps->page_type) {
++        case VBI_TOP_BLOCK:
++            top_label(ctx, pg, pg->font[0], 2, i, 32 + VBI_YELLOW, 2);
++            return;
++        case VBI_TOP_GROUP:
++            if (!got) {
++                top_label(ctx, pg, pg->font[0], 1, i, 32 + VBI_GREEN, 1);
++                got = 1;
++            }
++            break;
++        }
++    }
++}
++
++/* column_41: the artificial 41st column. libzvbi's last statement writes row 25's column 41, past vbi_page.text[] —
++ * into its colour map: entry 13 takes entry 11's value, entry 14 entry 12's low half with 0x0020 (that cell's
++ * character) in its high half (vbi_char and vbi_page as laid out by GCC / Clang, little-endian). */
++static void column_41(VbiPage *pg, const Extension *ext)
++{
++    VbiChar *acp = pg->text;
++    int black0 = 1, cont39 = 1;
++
++    acp[40] = acp[39];
++    acp[40].unicode = 0x0020;
++    if (pg->rows == 1)
++        return;
++    acp += 41;
++    for (int row = 1; row <= 24; ++row) {
++        if (0x0020 != acp[0].unicode || (VBI_BLACK != acp[0].background && 32 != acp[0].background))
++            black0 = 0;
++        if (IS_GFX(acp[39].unicode))
++            if (acp[38].unicode != acp[39].unicode || acp[38].foreground != acp[39].foreground ||
++                acp[38].background != acp[39].background)
++                cont39 = 0;
++        acp += 41;
++    }
++    acp = pg->text + 41;
++    if (!black0 && cont39) {
++        for (int row = 1; row <= 24; ++row) {
++            acp[40] = acp[39];
++            if (!IS_GFX(acp[39].unicode))
++                acp[40].unicode = 0x0020;
++            acp += 41;
++        }
++    } else {
++        VbiChar ac;
++        memset(&ac, 0, sizeof(ac));
++        ac.unicode = 0x0020;
++        ac.foreground = ext->foreground_clut + VBI_WHITE;
++        ac.background = ext->background_clut + VBI_BLACK;
++        ac.opacity = pg->page_opacity[1];
++        for (int row = 1; row <= 24; ++row) {
++            acp[40] = ac;
++            acp += 41;
++        }
++    }
++    pg->color_map[13] = pg->color_map[11];
++    pg->color_map[14] = (pg->color_map[12] & 0xFFFF) | (0x0020u << 16);
++}
++
++/* vbi_format_vt_page at Level 3.5, 25 rows, with navigation */
++static int format_vt_page(XmpTeletextContext *ctx, VbiPage *pg, const CachePage *vtp)
++{
++    char buf[16];
++    Magazine *mag;
++    const Extension *ext;
++    int column, row, i, ext_is_magazine;
++    const uint8_t *lop_flat;
++    const int display_rows = ROWS;
++
++    if (vtp->function != PAGE_FUNCTION_LOP && vtp->function != PAGE_FUNCTION_EACEM_TRIGGER)
++        return 0;
++    pg->pgno = vtp->pgno;
++    pg->subno = vtp->subno;
++    pg->rows = display_rows;
++    pg->columns = EXT_COLUMNS;
++    mag = network_magazine(ctx, vtp->pgno);
++    ext_is_magazine = !(vtp->x28_designations & 0x11);
++    ext = ext_is_magazine ? &mag->extension : &vtp->data.ext_lop.ext;
++
++    character_set_designation(ctx, pg->font, ext, vtp, ext_is_magazine);
++    screen_color(pg, vtp->flags, ext->def_screen_color);
++    memcpy(pg->color_map, ext->color_map, sizeof(pg->color_map));   /* brightness 128, contrast 64: unchanged */
++
++    pg->page_opacity[1] = (vtp->flags & (C5_NEWSFLASH | C6_SUBTITLE | C10_INHIBIT_DISPLAY)) ?
++                          VBI_TRANSPARENT_SPACE : VBI_OPAQUE;
++    pg->boxed_opacity[1] = (vtp->flags & C10_INHIBIT_DISPLAY) ? VBI_TRANSPARENT_SPACE : VBI_SEMI_TRANSPARENT;
++    if (vtp->flags & C7_SUPPRESS_HEADER) {
++        pg->page_opacity[0] = VBI_TRANSPARENT_SPACE;
++        pg->boxed_opacity[0] = VBI_TRANSPARENT_SPACE;
++    } else {
++        pg->page_opacity[0] = pg->page_opacity[1];
++        pg->boxed_opacity[0] = pg->boxed_opacity[1];
++    }
++    for (i = 0; i < 6; i++)
++        pg->nav_link[i].pgno = pg->nav_link[i].subno = 0;
++
++    snprintf(buf, sizeof(buf), "\2%x.%02x\7", vtp->pgno, vtp->subno & 0xff);
++    lop_flat = &vtp->data.lop.raw[0][0];  /* libzvbi reads raw[0][i] with i running on through the rows */
++
++    /* Level 1 formatting */
++    i = 0;
++    for (row = 0; row < display_rows; row++) {
++        const FontDescr *font = pg->font[0];
++        int mosaic_unicodes = 0xEE20, held_mosaic_unicode = 0xEE20, esc = 0;
++        int hold = 0, mosaic = 0, double_height = 0, wide_char = 0;
++        VbiChar ac, *acp = &pg->text[row * EXT_COLUMNS];
++
++        memset(&ac, 0, sizeof(ac));
++        ac.unicode = 0x0020;
++        ac.foreground = ext->foreground_clut + VBI_WHITE;
++        ac.background = ext->background_clut + VBI_BLACK;
++        ac.opacity = pg->page_opacity[row > 0];
++        acp[COLUMNS] = ac;                /* artificial column 41 */
++
++        for (column = 0; column < COLUMNS; ++column) {
++            int raw;
++
++            if (row == 0 && column < 8) {
++                raw = buf[column];
++                i++;
++            } else if ((raw = unpar8(lop_flat[i++])) < 0) {   /* raw[0] runs on through the rows */
++                raw = ' ';
++            }
++
++            /* set-at spacing attributes */
++            switch (raw) {
++            case 0x09: ac.flash = 0; break;
++            case 0x0C: ac.size = VBI_NORMAL_SIZE; break;
++            case 0x18: ac.conceal = 1; break;
++            case 0x19: mosaic_unicodes = 0xEE20; break;
++            case 0x1A: mosaic_unicodes = 0xEE00; break;
++            case 0x1C: ac.background = ext->background_clut + VBI_BLACK; break;
++            case 0x1D: ac.background = ext->background_clut + (ac.foreground & 7); break;
++            case 0x1E: hold = 1; break;
++            }
++            if (raw <= 0x1F) {
++                ac.unicode = (hold & mosaic) ? held_mosaic_unicode : 0x0020;
++            } else {
++                if (mosaic && (raw & 0x20)) {
++                    held_mosaic_unicode = mosaic_unicodes + raw - 0x20;
++                    ac.unicode = held_mosaic_unicode;
++                } else {
++                    ac.unicode = teletext_unicode(font->G0, font->subset, raw);
++                }
++            }
++            if (wide_char) {
++                wide_char = 0;
++            } else {
++                acp[column] = ac;
++                wide_char = ac.size & VBI_DOUBLE_WIDTH;
++                if (wide_char) {
++                    if (column < COLUMNS - 1) {
++                        acp[column + 1] = ac;
++                        acp[column + 1].size = VBI_OVER_TOP;
++                    } else {
++                        acp[column].size = VBI_NORMAL_SIZE;
++                        wide_char = 0;
++                    }
++                }
++            }
++
++            /* set-after spacing attributes */
++            switch (raw) {
++            case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x06: case 0x07:
++                ac.foreground = ext->foreground_clut + (raw & 7);
++                ac.conceal = 0;
++                mosaic = 0;
++                break;
++            case 0x08:
++                ac.flash = 1;
++                break;
++            case 0x0A:
++                if (column < COLUMNS - 1 && unpar8(lop_flat[i]) == 0x0a)
++                    ac.opacity = pg->page_opacity[row > 0];
++                break;
++            case 0x0B:
++                if (column < COLUMNS - 1 && unpar8(lop_flat[i]) == 0x0b)
++                    ac.opacity = pg->boxed_opacity[row > 0];
++                break;
++            case 0x0D:
++                if (row <= 0 || row >= 23)
++                    break;
++                ac.size = VBI_DOUBLE_HEIGHT;
++                double_height = 1;
++                break;
++            case 0x0E:
++                if (column < COLUMNS - 1)
++                    ac.size = VBI_DOUBLE_WIDTH;
++                break;
++            case 0x0F:
++                if (column >= COLUMNS - 1 || row <= 0 || row >= 23)
++                    break;
++                ac.size = VBI_DOUBLE_SIZE;
++                double_height = 1;
++                break;
++            case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
++                ac.foreground = ext->foreground_clut + (raw & 7);
++                ac.conceal = 0;
++                mosaic = 1;
++                break;
++            case 0x1F:
++                hold = 0;
++                break;
++            case 0x1B:
++                font = pg->font[esc ^= 1];
++                break;
++            }
++        }
++        if (double_height) {
++            for (column = 0; column < EXT_COLUMNS; column++) {
++                ac = acp[column];
++                switch (ac.size) {
++                case VBI_DOUBLE_HEIGHT:
++                    ac.size = VBI_DOUBLE_HEIGHT2;
++                    acp[EXT_COLUMNS + column] = ac;
++                    break;
++                case VBI_DOUBLE_SIZE:
++                    ac.size = VBI_DOUBLE_SIZE2;
++                    acp[EXT_COLUMNS + column] = ac;
++                    ac.size = VBI_OVER_BOTTOM;
++                    acp[EXT_COLUMNS + (++column)] = ac;
++                    break;
++                default:                  /* NORMAL, DOUBLE_WIDTH, OVER_TOP */
++                    ac.size = VBI_NORMAL_SIZE;
++                    ac.unicode = 0x0020;
++                    acp[EXT_COLUMNS + column] = ac;
++                    break;
++                }
++            }
++            i += COLUMNS;
++            row++;
++        }
++    }
++
++    /* local enhancement data and objects */
++    {
++        VbiPage *page = av_malloc(sizeof(*page));
++        int success;
++
++        if (!page) {
++            ctx->handler_ret = AVERROR(ENOMEM);
++            return 0;
++        }
++        memcpy(page, pg, sizeof(*page));
++        if (!(vtp->flags & (C5_NEWSFLASH | C6_SUBTITLE))) {
++            pg->boxed_opacity[0] = VBI_TRANSPARENT_SPACE;
++            pg->boxed_opacity[1] = VBI_TRANSPARENT_SPACE;
++        }
++        if (vtp->x26_designations & 1)
++            success = enhance(ctx, mag, ext, pg, vtp, LOCAL_ENHANCEMENT_DATA, vtp->data.enh_lop.enh, 16 * 13, 0, 0,
++                              display_rows == 1);
++        else
++            success = default_object_invocation(ctx, mag, ext, pg, vtp, display_rows == 1);
++        if (success) {
++            post_enhance(pg, display_rows);
++        } else {
++            av_log(ctx, AV_LOG_TRACE, "page %03x.%04x: enhancement failed, shown at Level 1\n", vtp->pgno, vtp->subno);
++            memcpy(pg, page, sizeof(*pg));
++        }
++        av_free(page);
++    }
++
++    /* navigation */
++    pg->nav_link[5].pgno = ctx->initial_page.pgno;
++    pg->nav_link[5].subno = ctx->initial_page.subno;
++    if (vtp->data.lop.have_flof) {
++        if (vtp->data.lop.link[5].pgno >= 0x100 && vtp->data.lop.link[5].pgno <= 0x899 &&
++            (vtp->data.lop.link[5].pgno & 0xFF) != 0xFF) {
++            pg->nav_link[5].pgno = vtp->data.lop.link[5].pgno;
++            pg->nav_link[5].subno = vtp->data.lop.link[5].subno;
++        }
++        if (!(vtp->lop_packets & (1 << 24)))
++            flof_navigation_bar(pg, vtp);   /* flof_links (row 24 sent) only marks links */
++    } else if (ctx->have_top) {
++        top_navigation_bar(ctx, pg, vtp);
++    }
++    column_41(pg, ext);
++    return 1;
++}
++
++/* ── txt_lang: the region a language's pages are sent in ─────────────────────────────────────────────────────────── */
++
++/* The designation code a language's subtitles are sent in when the broadcaster sends none (ISO 639-2, B and T);
++ * -1 for a language not listed. */
++static int lang_designation(const char *lang)
++{
++    static const struct { const char *codes; int d; } map[] = {
++        { "pol", 8 }, { "tur", 22 }, { "srp scc hrv scr slv bos", 29 }, { "ron rum mol", 31 }, { "est", 34 },
++        { "lav lit", 35 }, { "rus bul bel mkd mac kaz", 36 }, { "ukr", 37 }, { "ell gre", 55 }, { "ara", 71 },
++        { "heb", 85 }, { "deu ger", 1 }, { "swe fin hun nor nob dan isl ice", 2 }, { "ita", 3 }, { "fra fre", 4 },
++        { "spa por cat glg", 5 }, { "ces cze slk slo", 6 },
++    };
++    char l[4];
++    if (!lang || strlen(lang) < 3)
++        return -1;
++    for (int i = 0; i < 3; i++)
++        l[i] = av_tolower(lang[i]);
++    l[3] = 0;
++    for (int i = 0; i < FF_ARRAY_ELEMS(map); i++) {
++        const char *p = map[i].codes;
++        while ((p = strstr(p, l))) {
++            if ((p == map[i].codes || p[-1] == ' ') && (p[3] == 0 || p[3] == ' '))
++                return map[i].d;
++            p++;
++        }
++    }
++    return -1;
++}
++
++/* ── the ASS / text output (libzvbi-teletextdec.c) ────────────────────────────────────────────────────────────────── */
++
++static void subtitle_rect_free(AVSubtitleRect **rect)
++{
++    if (!*rect)
++        return;
++    av_freep(&(*rect)->ass);
++    av_freep(rect);
++}
++
++/* libzvbi_teletext reads vbi_page.color_map[] with the colour index; past entry 39 that is other memory, reachable
++ * only through the BTT links libzvbi stores past its array (btt_link_spill): taken as black here */
++static uint32_t page_color(const VbiPage *page, unsigned ci)
++{
++    return ci < 40 ? page->color_map[ci] : 0;
++}
++
++static void bprint_color(const char *type, AVBPrint *buf, const VbiPage *page, unsigned ci)
++{
++    uint32_t c = page_color(page, ci);
++    av_bprintf(buf, "{\\%s&H%02X%02X%02X&}", type, VBI_B(c), VBI_G(c), VBI_R(c));
++}
++
++#define IS_TXT_SPACE(ch) ((ch).unicode < 0x0020 || (ch).unicode >= 0xe000 || (ch).unicode == 0x00a0 || \
++                          (ch).size > VBI_DOUBLE_SIZE || (ch).opacity == VBI_TRANSPARENT_SPACE)
++
++static void get_trim_info(const VbiPage *page, const VbiChar *row, int *leading, int *trailing, int *olen)
++{
++    int i, len = 0, char_seen = 0;
++
++    *leading = 0;
++    for (i = 0; i < page->columns; i++) {
++        uint16_t out = IS_TXT_SPACE(row[i]) ? 32 : row[i].unicode;
++        if (out == 32 && !char_seen)
++            (*leading)++;
++        else if (out != 32)
++            char_seen = 1, len = i - (*leading) + 1;
++    }
++    *olen = len;
++    *trailing = len > 0 ? page->columns - *leading - len : page->columns;
++}
++
++static void decode_string(const VbiPage *page, const VbiChar *row, AVBPrint *buf, int start, int end,
++                          int *cur_color, int *cur_back_color)
++{
++    for (int i = start; i < end; i++) {
++        uint16_t out = IS_TXT_SPACE(row[i]) ? 32 : row[i].unicode;
++
++        if (*cur_color != row[i].foreground) {
++            bprint_color("c", buf, page, row[i].foreground);
++            *cur_color = row[i].foreground;
++        }
++        if (*cur_back_color != row[i].background) {
++            bprint_color("3c", buf, page, row[i].background);
++            *cur_back_color = row[i].background;
++        }
++        if (out == 32) {
++            av_bprintf(buf, "\\h");
++        } else if (out == '\\' || out == '{' || out == '}') {
++            av_bprintf(buf, "\\%c", (char)out);
++        } else {
++            uint8_t tmp;
++            PUT_UTF8(out, tmp, av_bprint_chars(buf, tmp, 1););
++        }
++    }
++}
++
++static int gen_sub_ass(XmpTeletextContext *ctx, AVSubtitleRect *sub_rect, const VbiPage *page, int chop_top)
++{
++    int i, leading, trailing, len;
++    int last_trailing = -1, last_leading = -1;
++    int min_trailing = page->columns, min_leading = page->columns;
++    int alignment = 2, vertical_align = -1;
++    int can_align_left = 1, can_align_right = 1, can_align_center = 1;
++    int is_subtitle_page = ctx->subtitle_map[page->pgno & 0x7ff];
++    int empty_lines = 0;
++    int cur_color = VBI_WHITE, cur_back_color = VBI_BLACK;
++    AVBPrint buf;
++
++    av_bprint_init(&buf, 0, AV_BPRINT_SIZE_UNLIMITED);
++    for (i = chop_top; i < page->rows; i++) {
++        const VbiChar *row = page->text + i * page->columns;
++        get_trim_info(page, row, &leading, &trailing, &len);
++        if (len) {
++            if (last_leading != -1 && last_leading != leading || leading > 5)
++                can_align_left = 0;
++            if (last_trailing != -1 && last_trailing != trailing || trailing > 2)
++                can_align_right = 0;
++            if (last_trailing != -1 && (FFABS((trailing - leading) - (last_trailing - last_leading)) > 1) || trailing - leading > 4)
++                can_align_center = 0;
++            last_leading = leading;
++            last_trailing = trailing;
++            min_leading = FFMIN(leading, min_leading);
++            min_trailing = FFMIN(trailing, min_trailing);
++        }
++    }
++    if (!can_align_right && can_align_left && !can_align_center) {
++        ctx->last_ass_alignment = alignment = 1;
++    } else if (!can_align_right && !can_align_left && can_align_center) {
++        ctx->last_ass_alignment = alignment = 2;
++    } else if (can_align_right && !can_align_left && !can_align_center) {
++        ctx->last_ass_alignment = alignment = 3;
++    } else {
++        if (ctx->last_ass_alignment == 1 && can_align_left ||
++            ctx->last_ass_alignment == 2 && can_align_center ||
++            ctx->last_ass_alignment == 3 && can_align_right)
++            alignment = ctx->last_ass_alignment;
++    }
++    for (i = chop_top; i < page->rows; i++) {
++        int j, is_transparent_line;
++        const VbiChar *row = page->text + i * page->columns;
++
++        for (j = 0; j < page->columns; j++)
++            if (row[j].opacity != VBI_TRANSPARENT_SPACE)
++                break;
++        is_transparent_line = (j == page->columns);
++        len = is_transparent_line ? 0 : page->columns;
++        leading = trailing = is_transparent_line ? page->columns : 0;
++        if (is_subtitle_page) {
++            if (!is_transparent_line)
++                get_trim_info(page, row, &leading, &trailing, &len);
++            if (vertical_align == -1 && len) {
++                vertical_align = (2 - (av_clip(i + 1, 0, 23) / 8));
++                av_bprintf(&buf, "{\\an%d}", alignment + vertical_align * 3);
++                if (vertical_align != 2)
++                    empty_lines = 0;
++            }
++            if (len && empty_lines > 1)
++                for (empty_lines /= 2; empty_lines > 0; empty_lines--)
++                    av_bprintf(&buf, " \\N");
++            if (alignment == 1 || alignment == 2 && !can_align_center)
++                leading = min_leading;
++            if (alignment == 3 || alignment == 2 && !can_align_center)
++                trailing = min_trailing;
++        }
++        if (len || !is_subtitle_page) {
++            decode_string(page, row, &buf, leading, page->columns - trailing, &cur_color, &cur_back_color);
++            av_bprintf(&buf, " \\N");
++            empty_lines = 0;
++        } else {
++            empty_lines++;
++        }
++    }
++    if (vertical_align == 0)
++        for (empty_lines = (empty_lines - 1) / 2; empty_lines > 0; empty_lines--)
++            av_bprintf(&buf, " \\N");
++    if (!av_bprint_is_complete(&buf)) {
++        av_bprint_finalize(&buf, NULL);
++        return AVERROR(ENOMEM);
++    }
++    if (buf.len) {
++        sub_rect->type = SUBTITLE_ASS;
++        sub_rect->ass = ff_ass_get_dialog(ctx->readorder++, 0, is_subtitle_page ? "Subtitle" : "Teletext", NULL, buf.str);
++        if (!sub_rect->ass) {
++            av_bprint_finalize(&buf, NULL);
++            return AVERROR(ENOMEM);
++        }
++    } else {
++        sub_rect->type = SUBTITLE_NONE;
++    }
++    av_bprint_finalize(&buf, NULL);
++    return 0;
++}
++
++static int chop_spaces_utf8(const unsigned char *t, int len)
++{
++    t += len;
++    while (len > 0) {
++        if (*--t != ' ' || (len - 1 > 0 && *(t - 1) & 0x80))
++            break;
++        --len;
++    }
++    return len;
++}
++
++/* exp-txt.c vbi_print_page_region in table mode (UTF-8): every cell of rows row0 ... rows - 1, the hidden half of a
++ * larger character as a space, a line break after each row but the last. The result is a C string: a cell holding
++ * code 0 (a letter and accent with no Unicode form) ends it there, as the NUL it becomes ends libzvbi_teletext's text. */
++static void print_page_region(const VbiPage *pg, AVBPrint *out, int row0)
++{
++    for (int y = row0; y < pg->rows; y++) {
++        for (int x = 0; x < pg->columns; x++) {
++            VbiChar ac = pg->text[y * pg->columns + x];
++            uint8_t tmp;
++            if (ac.size > VBI_DOUBLE_SIZE)
++                ac.unicode = 0x0020;
++            if (!ac.unicode)
++                return;
++            PUT_UTF8(ac.unicode, tmp, av_bprint_chars(out, tmp, 1););
++        }
++        if (y < pg->rows - 1)
++            av_bprint_chars(out, '\n', 1);
++    }
++}
++
++static int gen_sub_text(XmpTeletextContext *ctx, AVSubtitleRect *sub_rect, const VbiPage *page, int chop_top)
++{
++    const char *in;
++    AVBPrint text, buf, ev;
++    int ret = 0;
++
++    av_bprint_init(&text, 0, AV_BPRINT_SIZE_UNLIMITED);
++    print_page_region(page, &text, chop_top);
++    if (!av_bprint_is_complete(&text)) {
++        av_bprint_finalize(&text, NULL);
++        return AVERROR(ENOMEM);
++    }
++    in = text.str;
++    av_bprint_init(&buf, 0, TEXT_MAXSZ);
++    if (ctx->chop_spaces) {
++        for (;;) {
++            int nl, sz;
++            in += strspn(in, " \n");
++            for (nl = 0; in[nl]; ++nl)
++                if (in[nl] == '\n' && (nl == 0 || !(in[nl - 1] & 0x80)))
++                    break;
++            if (!in[nl])
++                break;
++            sz = chop_spaces_utf8((const unsigned char *)in, nl);
++            av_bprint_append_data(&buf, in, sz);
++            av_bprintf(&buf, "\n");
++            in += nl;
++        }
++    } else {
++        av_bprintf(&buf, "%s\n", in);
++    }
++    av_bprint_finalize(&text, NULL);
++    if (!av_bprint_is_complete(&buf)) {
++        av_bprint_finalize(&buf, NULL);
++        return AVERROR(ENOMEM);
++    }
++    if (buf.len) {
++        av_bprint_init(&ev, 0, AV_BPRINT_SIZE_UNLIMITED);
++        ff_ass_bprint_text_event(&ev, buf.str, strlen(buf.str), "", 0);
++        if (!av_bprint_is_complete(&ev)) {
++            ret = AVERROR(ENOMEM);
++        } else {
++            sub_rect->type = SUBTITLE_ASS;
++            if (!(sub_rect->ass = ff_ass_get_dialog(ctx->readorder++, 0, NULL, NULL, ev.str)))
++                ret = AVERROR(ENOMEM);
++        }
++        av_bprint_finalize(&ev, NULL);
++    } else {
++        sub_rect->type = SUBTITLE_NONE;
++    }
++    av_bprint_finalize(&buf, NULL);
++    return ret;
++}
++
++/* libzvbi_teletext's event handler: a page libzvbi stored is fetched from the cache (its exact subcode), formatted and
++ * written, when the page filter takes it */
++static void handler(AVCodecContext *avctx, XmpTeletextContext *ctx, int pgno, int subno)
++{
++    char pgno_str[12];
++    int chop_top, res, is_subtitle_page = ctx->subtitle_map[pgno & 0x7ff];
++    CachePage *vtp;
++    VbiPage *page;
++
++    snprintf(pgno_str, sizeof(pgno_str), "%03x", pgno);
++    av_log(avctx, AV_LOG_DEBUG, "decoded page %s.%02x\n", pgno_str, subno & 0xFF);
++    if (strcmp(ctx->pgno, "*") && (strcmp(ctx->pgno, "subtitle") || !is_subtitle_page) && !strstr(ctx->pgno, pgno_str))
++        return;
++    if (ctx->handler_ret < 0)
++        return;
++    if (!(vtp = cache_get_page(ctx, pgno, subno, -1)))
++        return;
++    if (!(page = av_mallocz(sizeof(*page)))) {
++        ctx->handler_ret = AVERROR(ENOMEM);
++        return;
++    }
++    if (!format_vt_page(ctx, page, vtp)) {
++        av_free(page);
++        return;
++    }
++    chop_top = ctx->chop_top || ((page->rows > 1) && is_subtitle_page);
++    if (ctx->nb_pages < MAX_BUFFERED_PAGES) {
++        TxtPending *cur_page = &ctx->pages[ctx->nb_pages];
++        cur_page->rect = av_mallocz(sizeof(*cur_page->rect));
++        cur_page->pts = ctx->pts;
++        if (cur_page->rect) {
++            res = ctx->format_id == 1 ? gen_sub_text(ctx, cur_page->rect, page, chop_top)
++                                      : gen_sub_ass(ctx, cur_page->rect, page, chop_top);
++            if (res < 0) {
++                subtitle_rect_free(&cur_page->rect);
++                ctx->handler_ret = res;
++            } else {
++                ctx->nb_pages++;
++            }
++        } else {
++            ctx->handler_ret = AVERROR(ENOMEM);
++        }
++    } else {
++        av_log(avctx, AV_LOG_ERROR, "Buffered too many pages, dropping page %s.\n", pgno_str);
++        ctx->handler_ret = AVERROR(ENOSYS);
++    }
++    av_free(page);
++}
++
++/* ── storing pages (packet.c) ──────────────────────────────────────────────────────────────────────────────────── */
++
++/* same_header: the text of two page headers (bytes 8-31; the page's own number where it first appears, and the byte
++ * after it, not compared) — 1 the same, 0 different, -2 inconclusive (a parity error, or the page number not found).
++ * (Its date-roll test reads past libzvbi's header buffer into numbers that never match, so it never answers there.) */
++static int same_header(int cur_pgno, const uint8_t *cur, const uint8_t *ref)
++{
++    uint8_t b[3];
++    int i, j = 32 - 3, err = 0, neq = 0;
++
++    b[2] = par8((cur_pgno & 15) + '0');
++    b[1] = par8(((cur_pgno >> 4) & 15) + '0');
++    b[0] = par8((cur_pgno >> 8) + '0');
++    for (i = 8; i < 32; cur++, ref++, i++) {
++        if (i < j && cur[0] == b[0] && cur[1] == b[1] && cur[2] == b[2]) {
++            j = i;
++            i += 3;
++            cur += 3;
++            ref += 3;
++            continue;
++        }
++        err |= unpar8(*cur);
++        err |= unpar8(*ref);
++        neq |= *cur - *ref;
++    }
++    if (err < 0 || j >= 32 - 3)
++        return -2;
++    return !neq;
++}
++
++static void store_lop(AVCodecContext *avctx, XmpTeletextContext *ctx, const CachePage *vtp)
++{
++    PageStat *ps;
++    int roll_header = !(vtp->flags & (C5_NEWSFLASH | C6_SUBTITLE | C7_SUPPRESS_HEADER | C9_INTERRUPTED | C10_INHIBIT_DISPLAY)) &&
++                      (vtp->pgno <= 0x199 || (vtp->flags & C11_MAGAZINE_SERIAL)) && is_bcd(vtp->pgno);
++
++    /* libzvbi's channel-switch test */
++    if (roll_header) {
++        const uint8_t *raw = vtp->data.lop.raw[0];
++        int r = same_header(vtp->pgno, raw + 8, ctx->header_page.pgno == 0 ? raw + 8 : ctx->header + 8);
++        if (r == 1) {
++            ctx->header_page.pgno = vtp->pgno;
++            memcpy(ctx->header + 8, raw + 8, 32);
++        } else if (r == 0 && !((vtp->pgno ^ ctx->header_page.pgno) & 0xF00)) {
++            av_log(avctx, AV_LOG_DEBUG, "page %03x: header differs from page %03x's, channel switch\n",
++                   vtp->pgno, ctx->header_page.pgno);
++            channel_switched(ctx);
++            return;
++        }
++    }
++    ps = network_page_stat(ctx, vtp->pgno);
++    if (ps->page_type != VBI_SUBTITLE_PAGE && (ps->page_type == VBI_NO_PAGE || ps->page_type == VBI_UNKNOWN_PAGE))
++        ps->page_type = VBI_NORMAL_PAGE;
++    if (ps->subcode >= 0xFFFE || vtp->subno > ps->subcode)
++        ps->subcode = vtp->subno;
++    if (cache_put_page(ctx, vtp))
++        handler(avctx, ctx, vtp->pgno, vtp->subno);
++}
++
++static void lop_parity_check(CachePage *cvtp, RawPage *rvtp)
++{
++    if (cvtp->x26_designations) {
++        const Triplet *trip = cvtp->data.enh_lop.enh, *trip_end = trip + 16 * 13;
++        unsigned row = 0;
++
++        /* X/26 fallback characters sent with even parity (EN 300 706 Table 25) are put right first */
++        for (; trip < trip_end; ++trip) {
++            if (trip->address < 40) {
++                switch (trip->mode) {
++                case 0x01: case 0x02: case 0x0B: case 0x08: case 0x09: case 0x0D: case 0x0F:
++                case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17:
++                case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
++                    rvtp->lop_raw[row][trip->address] = par8(rvtp->lop_raw[row][trip->address]);
++                    break;
++                }
++            } else if (trip->address > 63) {
++                break;
++            } else {
++                switch (trip->mode) {
++                case 0x01:
++                case 0x04:
++                    row = trip->address - 40;
++                    if (0 == row)
++                        row = 24;
++                    break;
++                case 0x07:
++                    row = 0;
++                    break;
++                }
++            }
++        }
++    }
++    /* Level 1 parity check: a row with good parity replaces the cached row */
++    for (int packet = 1; packet <= 25; ++packet) {
++        int n = 0;
++        if (!(rvtp->lop_packets & (1u << packet)))
++            continue;
++        for (int i = 0; i < 40; ++i)
++            n |= unpar8(rvtp->lop_raw[packet][i]);
++        if (n >= 0) {
++            memcpy(cvtp->data.lop.raw[packet], rvtp->lop_raw[packet], 40);
++            cvtp->lop_packets |= 1u << packet;
++        }
++    }
++}
++
++/* vbi_decode_teletext: one packet (42 bytes, LSB first) */
++static void decode_teletext(AVCodecContext *avctx, XmpTeletextContext *ctx, uint8_t *buffer)
++{
++    int pmag, mag0, mag8, packet;
++    RawPage *rvtp;
++    CachePage *cvtp;
++    uint8_t *p = buffer;
++
++    if ((pmag = unham16p(p)) < 0)
++        return;
++    mag0 = pmag & 7;
++    mag8 = mag0 ? mag0 : 8;
++    packet = pmag >> 3;
++    rvtp = ctx->raw_page + mag0;
++    cvtp = &rvtp->page;
++    p += 2;
++
++    switch (packet) {
++    case 0: {
++        int pgno, page, subpage, flags, function;
++        RawPage *curr;
++        CachePage *vtp;
++
++        if ((page = unham16p(p)) < 0) {
++            teletext_desync(ctx);
++            return;
++        }
++        pgno = mag8 * 256 + page;
++
++        /* the page this header terminates */
++        while ((curr = ctx->current)) {
++            vtp = &curr->page;
++            if ((vtp->flags & C11_MAGAZINE_SERIAL) && !(vtp->flags & C4_ERASE_PAGE)) {
++                if (vtp->pgno == pgno)
++                    break;
++            } else {
++                curr = rvtp;
++                vtp = &curr->page;
++                if ((vtp->pgno & 0xFF) == page && !(vtp->flags & C4_ERASE_PAGE))
++                    break;
++            }
++            switch (vtp->function) {
++            case PAGE_FUNCTION_DISCARD:
++            case PAGE_FUNCTION_EPG:
++                break;
++            case PAGE_FUNCTION_LOP:
++                lop_parity_check(vtp, curr);
++                store_lop(avctx, ctx, vtp);
++                break;
++            case PAGE_FUNCTION_GDRCS:
++            case PAGE_FUNCTION_DRCS:
++                if (convert_drcs(vtp, vtp->data.drcs.lop.raw[1]))
++                    cache_put_page(ctx, vtp);
++                break;
++            case PAGE_FUNCTION_MIP:
++                parse_mip(ctx, vtp);
++                break;
++            case PAGE_FUNCTION_EACEM_TRIGGER:
++                break;                    /* eacem_trigger: no trigger event is asked for */
++            default:
++                cache_put_page(ctx, vtp);
++                break;
++            }
++            vtp->function = PAGE_FUNCTION_DISCARD;
++            break;
++        }
++
++        /* the new page */
++        cvtp->pgno = pgno;
++        ctx->current = rvtp;
++        subpage = unham16p(p + 2) + unham16p(p + 4) * 256;
++        flags = unham16p(p + 6);
++        if (page == 0xFF || (subpage | flags) < 0) {
++            cvtp->function = PAGE_FUNCTION_DISCARD;
++            return;
++        }
++        cvtp->subno = subpage & 0x3F7F;
++        cvtp->national = ff_reverse[flags & 0xFF] & 7;
++        cvtp->flags = (flags << 16) + subpage;
++
++        if (pgno != 0x1E7 && !(cvtp->flags & C4_ERASE_PAGE) &&
++            (vtp = cache_get_page(ctx, cvtp->pgno, cvtp->subno, -1))) {
++            /* the cached copy, its function's data only */
++            memset(&cvtp->data, 0, sizeof(cvtp->data));
++            memcpy(&cvtp->data, &vtp->data, page_data_size(vtp));
++            cvtp->function = vtp->function;
++            if (cvtp->function == PAGE_FUNCTION_UNKNOWN || cvtp->function == PAGE_FUNCTION_LOP)
++                memcpy(cvtp->data.unknown.raw[0], p, 40);
++            cvtp->lop_packets = vtp->lop_packets;
++            cvtp->x26_designations = vtp->x26_designations;
++            cvtp->x27_designations = vtp->x27_designations;
++            cvtp->x28_designations = vtp->x28_designations;
++        } else {
++            PageStat *ps = network_page_stat(ctx, cvtp->pgno);
++
++            cvtp->flags |= C4_ERASE_PAGE;
++            if (cvtp->pgno == 0x1F0) {
++                cvtp->function = PAGE_FUNCTION_BTT;
++                ps->page_type = VBI_TOP_PAGE;
++            } else if (cvtp->pgno == 0x1E7) {
++                cvtp->function = PAGE_FUNCTION_EACEM_TRIGGER;
++                ps->page_type = VBI_DISP_SYSTEM_PAGE;
++                ps->subcode = 0;
++                memset(cvtp->data.unknown.raw, 0x20, sizeof(cvtp->data.unknown.raw));
++                memset(cvtp->data.enh_lop.enh, 0xFF, sizeof(cvtp->data.enh_lop.enh));
++            } else if (page == 0xFD) {
++                cvtp->function = PAGE_FUNCTION_MIP;
++                ps->page_type = VBI_SYSTEM_PAGE;
++            } else if (page == 0xFE) {
++                cvtp->function = PAGE_FUNCTION_MOT;
++                ps->page_type = VBI_SYSTEM_PAGE;
++            } else {
++                cvtp->function = PAGE_FUNCTION_UNKNOWN;
++                memcpy(cvtp->data.unknown.raw[0], p, 40);
++                memset(cvtp->data.unknown.raw[1], 0x20, sizeof(cvtp->data.unknown.raw) - 40);
++                memset(cvtp->data.unknown.link, 0xFF, sizeof(cvtp->data.unknown.link));
++                memset(cvtp->data.enh_lop.enh, 0xFF, sizeof(cvtp->data.enh_lop.enh));
++                cvtp->data.unknown.have_flof = 0;
++            }
++            cvtp->lop_packets = 1;
++            cvtp->x26_designations = 0;
++            cvtp->x27_designations = 0;
++            cvtp->x28_designations = 0;
++        }
++
++        if (cvtp->function == PAGE_FUNCTION_UNKNOWN) {
++            int type = network_page_stat(ctx, cvtp->pgno)->page_type, i;
++
++            function = PAGE_FUNCTION_UNKNOWN;
++            if ((type >= 0x01 && type <= 0x51) || (type >= 0x70 && type <= 0x7F) || (type >= 0x81 && type <= 0xD1) ||
++                (type >= 0xF4 && type <= 0xF7) || type == VBI_TOP_BLOCK || type == VBI_TOP_GROUP) {
++                function = PAGE_FUNCTION_LOP;
++            } else if (type == VBI_SYSTEM_PAGE) {
++                /* no MOT or MIP: remains unknown */
++            } else if (type == VBI_TOP_PAGE) {
++                for (i = 0; i < 8; i++)
++                    if (cvtp->pgno == ctx->btt_link[i].pgno)
++                        break;
++                if (i < 8)
++                    switch (ctx->btt_link[i].function) {
++                    case PAGE_FUNCTION_AIT:
++                    case PAGE_FUNCTION_MPT:
++                    case PAGE_FUNCTION_MPT_EX:
++                        function = ctx->btt_link[i].function;
++                        break;
++                    }
++            } else if (type == 0xE5 || (type >= 0xE8 && type <= 0xEB)) {
++                function = PAGE_FUNCTION_DRCS;
++            } else if (type == 0xE6 || (type >= 0xEC && type <= 0xEF)) {
++                function = PAGE_FUNCTION_POP;
++            } else if (type == VBI_TRIGGER_DATA) {
++                function = PAGE_FUNCTION_EACEM_TRIGGER;
++            } else if (type == VBI_EPG_DATA || (type >= 0x52 && type <= 0x6F) || type == VBI_ACI ||
++                       type == VBI_NOT_PUBLIC || (type >= 0xD2 && type <= 0xDF) || (type >= 0xE0 && type <= 0xE2) ||
++                       type == 0xE4 || (type >= 0xF0 && type <= 0xF3)) {
++                function = PAGE_FUNCTION_DISCARD;
++            } else if (page <= 0x99 && (page & 15) <= 9) {
++                function = PAGE_FUNCTION_LOP;
++            }
++            if (function != PAGE_FUNCTION_UNKNOWN)
++                convert_page(ctx, cvtp, 0, function);
++        }
++        cvtp->data.ext_lop.ext.designations = 0;
++        rvtp->lop_packets = 0;
++        rvtp->num_triplets = 0;
++        return;
++    }
++
++    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10: case 11: case 12: case 13:
++    case 14: case 15: case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 24: case 25:
++        switch (cvtp->function) {
++        case PAGE_FUNCTION_DISCARD:
++            return;
++        case PAGE_FUNCTION_MOT:
++            parse_mot(network_magazine(ctx, mag8 * 0x100), p, packet);
++            break;
++        case PAGE_FUNCTION_GPOP:
++        case PAGE_FUNCTION_POP:
++            if (!parse_pop(cvtp, p, packet))
++                return;
++            break;
++        case PAGE_FUNCTION_GDRCS:
++        case PAGE_FUNCTION_DRCS:
++            memcpy(cvtp->data.drcs.lop.raw[packet], p, 40);
++            break;
++        case PAGE_FUNCTION_BTT:
++            parse_btt(ctx, p, packet);
++            break;
++        case PAGE_FUNCTION_AIT:
++            parse_ait(cvtp, p, packet);
++            break;
++        case PAGE_FUNCTION_MPT:
++            parse_mpt(ctx, p, packet);
++            break;
++        case PAGE_FUNCTION_MPT_EX:
++            parse_mpt_ex(ctx, p, packet);
++            break;
++        case PAGE_FUNCTION_EPG:
++            break;
++        case PAGE_FUNCTION_LOP:
++            /* parity check postponed until the X/26 packets are in: lop_parity_check */
++            memcpy(rvtp->lop_raw[packet], p, 40);
++            rvtp->lop_packets |= 1u << packet;
++            return;
++        case PAGE_FUNCTION_EACEM_TRIGGER: {
++            int n = 0;
++            for (int i = 0; i < 40; i++)
++                n |= unpar8(p[i]);
++            if (n < 0)
++                return;
++        }
++            /* fall through */
++        default:                          /* MIP, unknown */
++            memcpy(cvtp->data.unknown.raw[packet], p, 40);
++            break;
++        }
++        cvtp->lop_packets |= 1u << packet;
++        return;
++
++    case 26: {
++        int designation;
++
++        switch (cvtp->function) {
++        case PAGE_FUNCTION_DISCARD:
++            return;
++        case PAGE_FUNCTION_GPOP:
++        case PAGE_FUNCTION_POP:
++            parse_pop(cvtp, p, packet);
++            return;
++        case PAGE_FUNCTION_GDRCS:
++        case PAGE_FUNCTION_DRCS:
++        case PAGE_FUNCTION_BTT:
++        case PAGE_FUNCTION_AIT:
++        case PAGE_FUNCTION_MPT:
++        case PAGE_FUNCTION_MPT_EX:
++            teletext_desync(ctx);         /* X/26 on these pages? */
++            return;
++        default:
++            break;
++        }
++        if ((designation = unham8(*p)) < 0)
++            return;
++        if (rvtp->num_triplets >= 16 * 13 || rvtp->num_triplets != designation * 13) {
++            rvtp->num_triplets = -1;
++            return;
++        }
++        p++;
++        for (int i = 0; i < 13; p += 3, i++) {
++            int t = unham24p(p);
++            Triplet *triplet;
++            if (t < 0)
++                break;
++            triplet = &cvtp->data.enh_lop.enh[rvtp->num_triplets++];
++            triplet->address = t & 0x3F;
++            triplet->mode = (t >> 6) & 0x1F;
++            triplet->data = t >> 11;
++        }
++        cvtp->x26_designations |= 1u << designation;
++        return;
++    }
++    case 27:
++        parse_27(p, cvtp, mag0);
++        return;
++    case 28:
++        if (cvtp->function == PAGE_FUNCTION_DISCARD)
++            return;
++        /* fall through */
++    case 29:
++        parse_28_29(ctx, p, cvtp, mag8, packet);
++        return;
++    case 30:
++    case 31:
++        if ((pmag & 15) == 0)             /* channel 0: packet 8/30 */
++            parse_8_30(ctx, buffer);
++        return;
++    }
++}
++
++/* ── the decoder (libzvbi-teletextdec.c) ─────────────────────────────────────────────────────────────────────────── */
++
++/* vbi_decoder_new as libzvbi_teletext makes it on the first packet after open or flush */
++static void decoder_new(XmpTeletextContext *ctx)
++{
++    cache_free(ctx);
++    memset(ctx->raw_page, 0, sizeof(ctx->raw_page));
++    ctx->current = NULL;
++    ctx->header_page.function = ctx->header_page.pgno = ctx->header_page.subno = 0;
++    memset(ctx->header, 0, sizeof(ctx->header));
++    ctx->region = 16;
++    channel_switched(ctx);
++    if (ctx->default_region != -1)
++        set_default_region(ctx, ctx->default_region);
++}
++
++/* slice_to_vbi_lines: every data unit of the PES packet first (the subtitle-page map and its erase work-around
++ * updated from each header), the lines decoded after */
++static int slice_to_vbi_lines(XmpTeletextContext *ctx, const uint8_t *buf, int size)
++{
++    int lines = 0;
++
++    while (size >= 2 && lines < MAX_SLICES) {
++        int data_unit_id = buf[0], data_unit_length = buf[1];
++        if (data_unit_length + 2 > size)
++            return AVERROR_INVALIDDATA;
++        if (ff_data_unit_id_is_teletext(data_unit_id)) {
++            if (data_unit_length != 0x2c) {
++                return AVERROR_INVALIDDATA;
++            } else {
++                uint8_t *p = ctx->lines[lines];
++                int pmag;
++                for (int i = 0; i < 42; i++)
++                    p[i] = ff_reverse[buf[4 + i]];
++                pmag = unham16p(p);
++                if (pmag >= 0 && pmag >> 3 == 0) {   /* a row 0 header */
++                    int page = unham16p(p + 2), flags1 = unham16p(p + 6), flags2 = unham16p(p + 8);
++                    if (page >= 0 && flags1 >= 0 && flags2 >= 0) {
++                        int pgno = ((pmag & 7) << 8) + page;
++                        /* not a newsflash, a subtitle page, header suppressed — or declared by the stream */
++                        ctx->subtitle_map[pgno] = ctx->declared[pgno] || (!(flags1 & 0x40) && flags1 & 0x80 && flags2 & 0x01);
++                        /* the erase flag of a repeated subtitle page header kept (libzvbi_teletext's work-around) */
++                        if (ctx->subtitle_map[pgno] && pgno == ctx->last_pgno) {
++                            int last_byte9 = unham8(ctx->last_p5);
++                            if (last_byte9 >= 0 && last_byte9 & 0x8) {
++                                int byte9 = unham8(p[5]);
++                                if (byte9 >= 0)
++                                    p[5] = ham8(byte9 | 0x8);
++                            }
++                        }
++                        ctx->last_pgno = pgno;
++                        ctx->last_p5 = p[5];
++                    }
++                }
++                lines++;
++            }
++        }
++        size -= data_unit_length + 2;
++        buf += data_unit_length + 2;
++    }
++    if (size)
++        av_log(ctx, AV_LOG_WARNING, "%d bytes remained after slicing data\n", size);
++    return lines;
++}
++
++static int teletext_decode_frame(AVCodecContext *avctx, AVSubtitle *sub, int *got_sub_ptr, const AVPacket *pkt)
++{
++    XmpTeletextContext *ctx = avctx->priv_data;
++    int ret = 0;
++
++    if (avctx->pkt_timebase.num && pkt->pts != AV_NOPTS_VALUE)
++        ctx->pts = av_rescale_q(pkt->pts, avctx->pkt_timebase, AV_TIME_BASE_Q);
++    if (pkt->size) {
++        int lines;
++        const int full_pes_size = pkt->size + 45;   /* PES header is 45 bytes */
++
++        if (full_pes_size < 184 || full_pes_size > 65504 || full_pes_size % 184 != 0)
++            return AVERROR_INVALIDDATA;
++        ctx->handler_ret = pkt->size;
++        if (ff_data_identifier_is_teletext(*pkt->data)) {
++            if ((lines = slice_to_vbi_lines(ctx, pkt->data + 1, pkt->size - 1)) < 0)
++                return lines;
++            for (int i = 0; i < lines; i++)
++                decode_teletext(avctx, ctx, ctx->lines[i]);
++        }
++        ctx->pts = AV_NOPTS_VALUE;
++        ret = ctx->handler_ret;
++    }
++    if (ret < 0)
++        return ret;
++
++    if (ctx->nb_pages) {
++        TxtPending *first = &ctx->pages[0];
++        sub->format = !!ctx->format_id;
++        sub->start_display_time = 0;
++        sub->end_display_time = ctx->sub_duration;
++        sub->num_rects = 0;
++        sub->pts = first->pts;
++        if (first->rect->type != SUBTITLE_NONE) {
++            sub->rects = av_malloc(sizeof(*sub->rects));
++            if (sub->rects) {
++                sub->num_rects = 1;
++                sub->rects[0] = first->rect;
++            } else {
++                ret = AVERROR(ENOMEM);
++            }
++        } else {
++            av_log(avctx, AV_LOG_DEBUG, "sending empty sub\n");
++            sub->rects = NULL;
++        }
++        if (!sub->rects)
++            subtitle_rect_free(&first->rect);
++        for (int i = 0; i < ctx->nb_pages - 1; i++)
++            ctx->pages[i] = ctx->pages[i + 1];
++        ctx->nb_pages--;
++        if (ret >= 0)
++            *got_sub_ptr = 1;
++    } else {
++        *got_sub_ptr = 0;
++    }
++    return ret;
++}
++
++/* libzvbi_teletext's ASS header: FFmpeg's default plus the styles the events name — "Teletext" (a whole page) and
++ * "Subtitle" (a subtitle page) */
++static int ass_subtitle_header(AVCodecContext *avctx)
++{
++    int ret = ff_ass_subtitle_header_default(avctx);
++    char *new_header;
++    const char *event_pos;
++
++    if (ret < 0)
++        return ret;
++    event_pos = strstr(avctx->subtitle_header, "\n[Events]\n");
++    if (!event_pos)
++        return AVERROR_BUG;
++    new_header = av_asprintf("%.*s%s%s",
++        (int)(event_pos - (const char *)avctx->subtitle_header), avctx->subtitle_header,
++        "Style: "
++        "Teletext,"                   /* Name */
++        "Monospace,11,"               /* Font{name,size} */
++        "&Hffffff,&Hffffff,&H0,&H0,"  /* {Primary,Secondary,Outline,Back}Colour */
++        "0,0,0,0,"                    /* Bold, Italic, Underline, StrikeOut */
++        "160,100,"                    /* Scale{X,Y} */
++        "0,0,"                        /* Spacing, Angle */
++        "3,0.1,0,"                    /* BorderStyle, Outline, Shadow */
++        "5,1,1,1,"                    /* Alignment, Margin[LRV] */
++        "0\n"                         /* Encoding */
++        "Style: "
++        "Subtitle,"                   /* Name */
++        "Monospace,16,"               /* Font{name,size} */
++        "&Hffffff,&Hffffff,&H0,&H0,"  /* {Primary,Secondary,Outline,Back}Colour */
++        "0,0,0,0,"                    /* Bold, Italic, Underline, StrikeOut */
++        "100,100,"                    /* Scale{X,Y} */
++        "0,0,"                        /* Spacing, Angle */
++        "1,1,1,"                      /* BorderStyle, Outline, Shadow */
++        "8,48,48,20,"                 /* Alignment, Margin[LRV] */
++        "0\n"                         /* Encoding */
++        , event_pos);
++    if (!new_header)
++        return AVERROR(ENOMEM);
++    av_free(avctx->subtitle_header);
++    avctx->subtitle_header = new_header;
++    avctx->subtitle_header_size = strlen(new_header);
++    return 0;
++}
++
++static av_cold int teletext_init_decoder(AVCodecContext *avctx)
++{
++    static AVOnce once = AV_ONCE_INIT;
++    XmpTeletextContext *ctx = avctx->priv_data;
++
++    ff_thread_once(&once, init_static_tables);
++    if (ctx->format_id == 0) {
++        av_log(avctx, AV_LOG_VERBOSE, "bitmap output is not offered by this decoder (txt_format=text or ass)\n");
++        return AVERROR(ENOSYS);
++    }
++    ctx->pts = AV_NOPTS_VALUE;
++    ctx->last_pgno = -1;
++    ctx->last_ass_alignment = 2;
++
++    memset(ctx->declared, 0, sizeof(ctx->declared));
++    memset(ctx->page_lang, -1, sizeof(ctx->page_lang));
++    ctx->nb_langs = 0;
++    if (ctx->lang) {
++        const char *s = ctx->lang;
++        while (*s && ctx->nb_langs < FF_ARRAY_ELEMS(ctx->langs)) {
++            while (*s == ',' || *s == ' ')
++                s++;
++            if (strlen(s) < 3)
++                break;
++            memcpy(ctx->langs[ctx->nb_langs], s, 3);
++            ctx->langs[ctx->nb_langs++][3] = 0;
++            s += 3;
++            while (*s && *s != ',')
++                s++;
++        }
++    }
++    /* the pages the stream's teletext descriptor declares as subtitles (type 2 / 5), from the demuxer's extradata
++     * (2 bytes per entry: type << 3 | magazine, page), in the descriptor's order — the order of txt_lang's codes */
++    if (avctx->extradata && avctx->extradata_size >= 2) {
++        for (int i = 0, e = 0; i + 1 < avctx->extradata_size; i += 2, e++) {
++            const int type = avctx->extradata[i] >> 3;
++            const int mag  = avctx->extradata[i] & 7;          /* 0 = magazine 8, as in a page header */
++            const int pgno = (mag << 8) | avctx->extradata[i + 1];
++            if (type == 2 || type == 5) {
++                ctx->declared[pgno] = 1;
++                if (e < ctx->nb_langs && ctx->page_lang[pgno] < 0)
++                    ctx->page_lang[pgno] = e;
++                av_log(avctx, AV_LOG_VERBOSE, "subtitle page %x%02x declared by the stream\n", mag ? mag : 8,
++                       avctx->extradata[i + 1]);
++            }
++        }
++    }
++    memcpy(ctx->subtitle_map, ctx->declared, sizeof(ctx->subtitle_map));
++    if (ctx->opacity == -1)
++        ctx->opacity = ctx->transparent_bg ? 0 : 255;
++    av_log(avctx, AV_LOG_VERBOSE, "page filter: %s\n", ctx->pgno);
++    decoder_new(ctx);                     /* libzvbi_teletext makes it on the first packet: nothing comes between */
++    return ctx->format_id == 1 ? ff_ass_subtitle_header_default(avctx) : ass_subtitle_header(avctx);
++}
++
++static av_cold int teletext_close_decoder(AVCodecContext *avctx)
++{
++    XmpTeletextContext *ctx = avctx->priv_data;
++
++    while (ctx->nb_pages)
++        subtitle_rect_free(&ctx->pages[--ctx->nb_pages].rect);
++    cache_free(ctx);
++    return 0;
++}
++
++static void teletext_flush(AVCodecContext *avctx)
++{
++    XmpTeletextContext *ctx = avctx->priv_data;
++
++    while (ctx->nb_pages)
++        subtitle_rect_free(&ctx->pages[--ctx->nb_pages].rect);
++    decoder_new(ctx);                     /* libzvbi_teletext deletes its decoder; the next packet makes a new one */
++    ctx->pts = AV_NOPTS_VALUE;
++    ctx->last_pgno = -1;
++    ctx->last_ass_alignment = 2;
++    memcpy(ctx->subtitle_map, ctx->declared, sizeof(ctx->subtitle_map));
++    if (!(avctx->flags2 & AV_CODEC_FLAG2_RO_FLUSH_NOOP))
++        ctx->readorder = 0;
++}
++
++#define OFFSET(x) offsetof(XmpTeletextContext, x)
++#define SD AV_OPT_FLAG_SUBTITLE_PARAM | AV_OPT_FLAG_DECODING_PARAM
++static const AVOption options[] = {
++    {"txt_page",        "page numbers to decode, subtitle for subtitles, * for all", OFFSET(pgno),   AV_OPT_TYPE_STRING, {.str = "*"},      0, 0,        SD},
++    {"txt_default_region", "default G0 character set used for decoding",     OFFSET(default_region), AV_OPT_TYPE_INT,    {.i64 = -1},      -1, 87,       SD},
++    {"txt_chop_top",    "discards the top teletext line",                    OFFSET(chop_top),       AV_OPT_TYPE_INT,    {.i64 = 1},        0, 1,        SD},
++    {"txt_format",      "format of the subtitles (text or ass; bitmap is not offered)", OFFSET(format_id), AV_OPT_TYPE_INT, {.i64 = 2},   0, 2,        SD,  .unit = "txt_format"},
++    {"bitmap",          NULL,                                                0,                      AV_OPT_TYPE_CONST,  {.i64 = 0},        0, 0,        SD,  .unit = "txt_format"},
++    {"text",            NULL,                                                0,                      AV_OPT_TYPE_CONST,  {.i64 = 1},        0, 0,        SD,  .unit = "txt_format"},
++    {"ass",             NULL,                                                0,                      AV_OPT_TYPE_CONST,  {.i64 = 2},        0, 0,        SD,  .unit = "txt_format"},
++    {"txt_left",        "x offset of generated bitmaps",                     OFFSET(x_offset),       AV_OPT_TYPE_INT,    {.i64 = 0},        0, 65535,    SD},
++    {"txt_top",         "y offset of generated bitmaps",                     OFFSET(y_offset),       AV_OPT_TYPE_INT,    {.i64 = 0},        0, 65535,    SD},
++    {"txt_chop_spaces", "chops leading and trailing spaces from text",       OFFSET(chop_spaces),    AV_OPT_TYPE_INT,    {.i64 = 1},        0, 1,        SD},
++    {"txt_duration",    "display duration of teletext pages in msecs",       OFFSET(sub_duration),   AV_OPT_TYPE_INT,    {.i64 = -1},      -1, 86400000, SD},
++    {"txt_transparent", "force transparent background of the teletext",      OFFSET(transparent_bg), AV_OPT_TYPE_INT,    {.i64 = 0},        0, 1,        SD},
++    {"txt_opacity",     "set opacity of the transparent background",         OFFSET(opacity),        AV_OPT_TYPE_INT,    {.i64 = -1},      -1, 255,      SD},
++    {"txt_lang",        "the stream's languages, one ISO 639-2 code per declared page", OFFSET(lang), AV_OPT_TYPE_STRING, {.str = NULL},  0, 0,        SD},
++    { NULL },
++};
++
++static const AVClass teletext_class = {
++    .class_name = "xmp_teletext",
++    .item_name  = av_default_item_name,
++    .option     = options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
++const FFCodec ff_xmp_teletext_decoder = {
++    .p.name         = "xmp_teletext",
++    CODEC_LONG_NAME("Teletext subtitles (built in)"),
++    .p.type         = AVMEDIA_TYPE_SUBTITLE,
++    .p.id           = AV_CODEC_ID_DVB_TELETEXT,
++    .p.capabilities = AV_CODEC_CAP_DELAY,
++    .p.priv_class   = &teletext_class,
++    .priv_data_size = sizeof(XmpTeletextContext),
++    .init           = teletext_init_decoder,
++    .close          = teletext_close_decoder,
++    FF_CODEC_DECODE_SUB_CB(teletext_decode_frame),
++    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
++    .flush          = teletext_flush,
++};
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -718,6 +718,7 @@
+ extern const FFCodec ff_ccaption_decoder;
+ extern const FFCodec ff_dvbsub_encoder;
+ extern const FFCodec ff_dvbsub_decoder;
++extern const FFCodec ff_xmp_teletext_decoder;
+ extern const FFCodec ff_dvdsub_encoder;
+ extern const FFCodec ff_dvdsub_decoder;
+ extern const FFCodec ff_jacosub_decoder;
+--- a/libavcodec/meson.build
++++ b/libavcodec/meson.build
+@@ -328,6 +328,7 @@
+   'dvaudio_decoder' : files('dvaudiodec.c'),
+   'dvaudio_parser' : files('dvaudio_parser.c'),
+   'dvbsub_decoder' : files('dvbsubdec.c'),
++  'xmp_teletext_decoder' : files('xmp_teletextdec.c','ass.c'),
+   'dvbsub_encoder' : files('dvbsubenc.c'),
+   'dvbsub_parser' : files('dvbsub_parser.c'),
+   'dvdsub_decoder' : files('dvdsubdec.c','dvdsub.c'),
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -1514,6 +1514,7 @@
+ option('ass_decoder', type: 'feature', value: 'auto')
+ option('ccaption_decoder', type: 'feature', value: 'auto')
+ option('dvbsub_decoder', type: 'feature', value: 'auto')
++option('xmp_teletext_decoder', type: 'feature', value: 'auto')
+ option('dvdsub_decoder', type: 'feature', value: 'auto')
+ option('jacosub_decoder', type: 'feature', value: 'auto')
+ option('microdvd_decoder', type: 'feature', value: 'auto')

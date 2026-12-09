@@ -1,0 +1,15 @@
+[wrap-git]
+# Hardware-decode loader, linked STATICALLY into the Linux libmpv.so / xmpe (build-xmp-linux-libmpv.sh).
+# Must be at least as new as the VA drivers on users' distros: a libva loader only finds
+# __vaDriverInit_<major>_<minor> at or below its own version (Fedora 43 drivers export 1_22;
+# Ubuntu 24.04's system libva 2.20 cannot load them). Bump with new libva releases.
+url = https://github.com/intel/libva.git
+revision = 2.24.1
+depth = 1
+
+[provide]
+# libva's meson declares these but never override_dependency()s them — map names to its variables.
+libva = libva_dep
+libva-drm = libva_drm_dep
+libva-x11 = libva_x11_dep
+libva-wayland = libva_wayland_dep

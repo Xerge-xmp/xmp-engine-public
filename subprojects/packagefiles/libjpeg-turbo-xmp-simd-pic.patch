@@ -1,0 +1,21 @@
+diff --git a/simd/meson.build b/simd/meson.build
+--- a/simd/meson.build
++++ b/simd/meson.build
+@@ -125,7 +125,7 @@
+       dir / 'jsimd.c',
+       simd_src,
+       include_directories: [incdir, 'nasm', dir],
+-      pic: get_option('default_library') != 'static',
++      pic: get_option('b_staticpic'),
+     )
+   endif
+ elif host_cpu in ['arm', 'aarch64']
+@@ -329,7 +329,7 @@
+     simd = static_library(
+       'simd',
+       simd_src_arm + files(dir / 'jsimd.c'),
+-      pic: get_option('default_library') != 'static',
++      pic: get_option('b_staticpic'),
+       include_directories: [incdir, 'arm', dir],
+       c_args: neon_flags,
+     )

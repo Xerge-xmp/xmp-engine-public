@@ -1,0 +1,53 @@
+--- a/libavcodec/libzvbi-teletextdec.c
++++ b/libavcodec/libzvbi-teletextdec.c
+@@ -77,6 +77,11 @@
+ 
+     int             readorder;
+     uint8_t         subtitle_map[2048];
++    /* XMP: the pages the stream's teletext descriptor DECLARES as subtitles (type 2 / 5), from the demuxer's extradata
++     * (2 bytes per entry: type << 3 | magazine, page). XMP-dvrhub MD/SUBTITLES_TV_SPEC.md A3: restreamed UK channels send
++     * page 888 without the header's "suppress header" bit, so the flag test alone never called it a subtitle page and
++     * mpv (txt_page=subtitle) showed nothing. A declared page is a subtitle page whatever its header flags say. */
++    uint8_t         declared_sub[2048];
+     int             last_pgno;
+     int             last_p5;
+     int             last_ass_alignment;
+@@ -612,7 +617,7 @@
+                     if (page >= 0 && flags1 >= 0 && flags2 >= 0) {
+                         int pgno = ((pmag & 7) << 8) + page;
+                         // Check for disabled NEWSFLASH flag and enabled SUBTITLE and SUPRESS_HEADER flags
+-                        ctx->subtitle_map[pgno] = (!(flags1 & 0x40) && flags1 & 0x80 && flags2 & 0x01);
++                        ctx->subtitle_map[pgno] = ctx->declared_sub[pgno] || (!(flags1 & 0x40) && flags1 & 0x80 && flags2 & 0x01);
+                         // Propagate ERASE_PAGE flag for repeated page headers to work around a libzvbi bug
+                         if (ctx->subtitle_map[pgno] && pgno == ctx->last_pgno) {
+                             int last_byte9 = vbi_unham8(ctx->last_p5);
+@@ -744,6 +749,20 @@
+     ctx->last_pgno = -1;
+     ctx->last_ass_alignment = 2;
+ 
++    memset(ctx->declared_sub, 0, sizeof(ctx->declared_sub));
++    if (avctx->extradata && avctx->extradata_size >= 2) {
++        for (int i = 0; i + 1 < avctx->extradata_size; i += 2) {
++            const int type = avctx->extradata[i] >> 3;
++            const int mag  = avctx->extradata[i] & 7;          /* 0 = magazine 8, as in a page header */
++            const int pgno = (mag << 8) | avctx->extradata[i + 1];
++            if (type == 2 || type == 5) {
++                ctx->declared_sub[pgno] = 1;
++                av_log(avctx, AV_LOG_VERBOSE, "subtitle page %x%02x declared by the stream\n", mag ? mag : 8, avctx->extradata[i + 1]);
++            }
++        }
++    }
++    memcpy(ctx->subtitle_map, ctx->declared_sub, sizeof(ctx->subtitle_map));
++
+     if (ctx->opacity == -1)
+         ctx->opacity = ctx->transparent_bg ? 0 : 255;
+ 
+@@ -774,7 +793,7 @@
+     ctx->pts = AV_NOPTS_VALUE;
+     ctx->last_pgno = -1;
+     ctx->last_ass_alignment = 2;
+-    memset(ctx->subtitle_map, 0, sizeof(ctx->subtitle_map));
++    memcpy(ctx->subtitle_map, ctx->declared_sub, sizeof(ctx->subtitle_map));
+     if (!(avctx->flags2 & AV_CODEC_FLAG2_RO_FLUSH_NOOP))
+         ctx->readorder = 0;
+     return 0;

@@ -1,0 +1,12 @@
+--- a/meson.build
++++ b/meson.build
+@@ -2554,7 +2554,8 @@
+ if conf.get('openssl') == 1
+   test_openssl_dep = dependency('openssl', required: false, version: '>= 3.0.0', static: conf.get('static').is_odd())
+   if test_openssl_dep.found()
+-    is_blocked_by_license = not get_option('version3').disabled() or get_option('gpl').disabled() or not get_option('nonfree').disabled()
++    # XMP: OpenSSL 3 is Apache-2.0, which goes with (L)GPL version 3 only — refused unless version3 (or nonfree) is on
++    is_blocked_by_license = get_option('version3').disabled() and get_option('nonfree').disabled()
+     if is_blocked_by_license
+       error('OpenSSL >=3.0.0 requires -Dversion3=enabled')
+     endif

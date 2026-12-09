@@ -1,0 +1,172 @@
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -50,6 +50,23 @@
+ #include "jni.h"
+ #include "mediacodec_wrapper.h"
+ #include "mediacodecdec_common.h"
++#include "atsc_a53.h"
++
++/* XMP: CLOSED CAPTIONS THROUGH THE HARDWARE DECODER (XMP-dvrhub MD/SUBTITLES_TV_SPEC.md A3).
++ *
++ * North American channels carry CEA-608/708 captions inside the video (ATSC A/53 "GA94" user data in an H.264 / HEVC
++ * SEI, or MPEG-2 picture user data). The software decoders export them as AV_FRAME_DATA_A53_CC and mpv turns that into
++ * its closed-caption track; MediaCodec never sees SEI as output, so with hwdec the captions were simply gone (measured
++ * on the TV emulator 2026-11-13, C-SPAN: software decode -> caption events, hwdec=mediacodec -> none).
++ *
++ * So the caption bytes are read from each PACKET on the way in (decode order) and held by its timestamp; when MediaCodec
++ * hands back the frame with that timestamp (display order) they are attached to it as A53 side data - the same thing
++ * the software decoder produces, so everything downstream is unchanged. */
++#define XMP_CC_SLOTS 48
++typedef struct XmpCC {
++    int64_t us;
++    AVBufferRef *buf;
++} XmpCC;
+ 
+ typedef struct MediaCodecH264DecContext {
+ 
+@@ -65,8 +82,97 @@
+     int use_ndk_codec;
+     // Ref. MediaFormat KEY_OPERATING_RATE
+     int operating_rate;
++
++    /* XMP: captions read from packets, waiting for their frame (see XMP_CC_SLOTS) */
++    XmpCC xmp_cc[XMP_CC_SLOTS];
++    int xmp_cc_n;
+ } MediaCodecH264DecContext;
+ 
++static void xmp_cc_clear(MediaCodecH264DecContext *s)
++{
++    for (int i = 0; i < s->xmp_cc_n; i++)
++        av_buffer_unref(&s->xmp_cc[i].buf);
++    s->xmp_cc_n = 0;
++}
++
++static void xmp_cc_drop(MediaCodecH264DecContext *s, int i)
++{
++    av_buffer_unref(&s->xmp_cc[i].buf);
++    memmove(&s->xmp_cc[i], &s->xmp_cc[i + 1], (s->xmp_cc_n - i - 1) * sizeof(XmpCC));
++    s->xmp_cc_n--;
++}
++
++static int64_t xmp_cc_us(AVCodecContext *avctx, int64_t pts)
++{
++    if (pts == AV_NOPTS_VALUE)
++        return AV_NOPTS_VALUE;
++    if (avctx->pkt_timebase.num && avctx->pkt_timebase.den)
++        return av_rescale_q(pts, avctx->pkt_timebase, AV_TIME_BASE_Q);
++    return pts;
++}
++
++/* The packet's A/53 caption data, if any. "GA94" + user_data_type_code 0x03 is searched in the raw bytes: those five
++ * bytes contain no 00 00 pair, so an emulation-prevention byte can never sit inside them; the cc_data after them is
++ * un-escaped (H.264 / HEVC) before ff_parse_a53_cc reads it. A false match in slice data would also have to pass that
++ * parser's own structure checks. */
++static void xmp_cc_capture(AVCodecContext *avctx, MediaCodecH264DecContext *s, const AVPacket *pkt)
++{
++    AVBufferRef *cc = NULL;
++    const uint8_t *p = pkt->data;
++    const int n = pkt->size;
++    const int escaped = avctx->codec_id == AV_CODEC_ID_H264 || avctx->codec_id == AV_CODEC_ID_HEVC;
++
++    if (avctx->codec_id != AV_CODEC_ID_H264 && avctx->codec_id != AV_CODEC_ID_HEVC &&
++        avctx->codec_id != AV_CODEC_ID_MPEG2VIDEO)
++        return;
++    if (!p || n < 8 || pkt->pts == AV_NOPTS_VALUE)
++        return;
++
++    for (int i = 0; i + 5 <= n; i++) {
++        if (p[i] != 'G' || p[i + 1] != 'A' || p[i + 2] != '9' || p[i + 3] != '4' || p[i + 4] != 0x03)
++            continue;
++        uint8_t tmp[256];
++        int m = 0, zeros = 0;
++        for (int j = i + 4; j < n && m < (int)sizeof(tmp); j++) {
++            if (escaped && zeros >= 2 && p[j] == 0x03) { zeros = 0; continue; }
++            tmp[m++] = p[j];
++            zeros = p[j] == 0 ? zeros + 1 : 0;
++        }
++        ff_parse_a53_cc(&cc, tmp, m);
++        i += 4;
++    }
++    if (!cc)
++        return;
++    if (s->xmp_cc_n == XMP_CC_SLOTS)
++        xmp_cc_drop(s, 0);
++    s->xmp_cc[s->xmp_cc_n].us  = xmp_cc_us(avctx, pkt->pts);
++    s->xmp_cc[s->xmp_cc_n].buf = cc;
++    s->xmp_cc_n++;
++}
++
++/* Give the frame the captions read from the packet with its timestamp; captions whose frame went by are dropped. */
++static void xmp_cc_attach(AVCodecContext *avctx, MediaCodecH264DecContext *s, AVFrame *frame)
++{
++    if (!s->xmp_cc_n || frame->pts == AV_NOPTS_VALUE)
++        return;
++    const int64_t us = xmp_cc_us(avctx, frame->pts);
++    for (int i = 0; i < s->xmp_cc_n; i++) {
++        const int64_t d = s->xmp_cc[i].us - us;
++        if (d >= -1000 && d <= 1000) {
++            AVBufferRef *buf = s->xmp_cc[i].buf;
++            s->xmp_cc[i].buf = NULL;
++            if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_A53_CC, buf))
++                av_buffer_unref(&buf);
++            xmp_cc_drop(s, i);
++            break;
++        }
++    }
++    /* a frame two seconds on means those captions' frames are never coming (dropped, or a discontinuity) */
++    for (int i = s->xmp_cc_n - 1; i >= 0; i--)
++        if (s->xmp_cc[i].us < us - 2000000 || s->xmp_cc[i].us > us + 30000000)
++            xmp_cc_drop(s, i);
++}
++
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+@@ -75,6 +181,7 @@
+     s->ctx = NULL;
+ 
+     av_packet_unref(&s->buffered_pkt);
++    xmp_cc_clear(s);
+ 
+     return 0;
+ }
+@@ -492,7 +599,7 @@
+     return ret;
+ }
+ 
+-static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++static int xmp_receive_frame_inner(AVCodecContext *avctx, AVFrame *frame)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+     int ret;
+@@ -702,6 +809,8 @@
+ 
+         /* fetch new packet or eof */
+         ret = ff_decode_get_packet(avctx, &s->buffered_pkt);
++        if (ret >= 0)
++            xmp_cc_capture(avctx, s, &s->buffered_pkt);
+         if (ret == AVERROR_EOF) {
+             AVPacket null_pkt = { 0 };
+             ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
+@@ -718,11 +827,21 @@
+     return AVERROR(EAGAIN);
+ }
+ 
++static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    MediaCodecH264DecContext *s = avctx->priv_data;
++    const int ret = xmp_receive_frame_inner(avctx, frame);
++    if (ret >= 0)
++        xmp_cc_attach(avctx, s, frame);
++    return ret;
++}
++
+ static void mediacodec_decode_flush(AVCodecContext *avctx)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+ 
+     av_packet_unref(&s->buffered_pkt);
++    xmp_cc_clear(s);
+ 
+     ff_mediacodec_dec_flush(avctx, s->ctx);
+ }

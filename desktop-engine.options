@@ -1,0 +1,27 @@
+# desktop-engine.options — THE DESKTOP ENGINE, defined once (MD/DESKTOP_ENGINE_LICENCE_SPEC.md S1, D7; owner 2026-12-09
+# "they literally run the same"). Every desktop target's script (build-xmp-mingw.sh, build-xmp-win-arm64.sh,
+# build-xmp-linux.sh, build-xmp-mac.sh, build-xmp.ps1) makes TWO builds from these sections and checks each with
+# TOOLS/licence-check.py. Only linking lines (cross files, TLS provider, static / symbolic linking, hwdec) stay in each
+# script. One meson option a line; '#' starts a comment.
+#
+# [xmpe]   the player program the app starts as its own process (IPC pipe), and FFmpeg's ffmpeg / ffprobe programs:
+#          GPL v3 (version3: valid with OpenSSL 3 on Linux / Mac and with Schannel on Windows alike).
+# [libmpv] the library xmp_mpvrender loads INTO the app's own process (the immersive guide preview): LGPL v3.
+
+[xmpe]
+-Dcplayer=true
+-Dlibmpv=false
+-Dgpl=true
+-Dffmpeg:gpl=enabled
+-Dffmpeg:version3=enabled
+-Dffmpeg:libzvbi=disabled
+-Dffmpeg:programs=enabled
+
+[libmpv]
+-Dcplayer=false
+-Dlibmpv=true
+-Dgpl=false
+-Dffmpeg:gpl=disabled
+-Dffmpeg:version3=enabled
+-Dffmpeg:libzvbi=disabled
+-Dffmpeg:programs=disabled

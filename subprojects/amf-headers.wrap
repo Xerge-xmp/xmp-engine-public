@@ -1,0 +1,8 @@
+[wrap-git]
+url = https://github.com/GPUOpen-LibrariesAndSDKs/AMF
+revision = master
+depth = 1
+directory = AMF
+
+[provide]
+dependency_names = amf-headers

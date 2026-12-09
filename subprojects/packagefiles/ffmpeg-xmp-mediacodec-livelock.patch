@@ -1,0 +1,196 @@
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index ea9362b..418e1ac 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -23,7 +23,13 @@
+ #include "config_components.h"
+ 
+ #include <stdint.h>
++#include <stdlib.h>
+ #include <string.h>
++#ifdef __ANDROID__
++#include <sys/system_properties.h>   /* XMP: debug.xmp.livelock fault injector */
++#endif
++
++#include "libavutil/time.h"          /* XMP: av_gettime_relative for the injector window */
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/common.h"
+@@ -491,6 +497,7 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     MediaCodecH264DecContext *s = avctx->priv_data;
+     int ret;
+     ssize_t index;
++    int xmp_starving = 0;   /* see the fault injector below */
+ 
+     /* In delay_flush mode, wait until the user has released or rendered
+        all retained frames. */
+@@ -500,13 +507,90 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+         }
+     }
+ 
++    /* XMP FAULT INJECTION — make the livelock happen ON DEMAND.
++     *
++     * The real fault needs both MediaCodec ports starved simultaneously, which in the field
++     * follows a live PTS discontinuity and is entirely at the mercy of the provider's ad splices:
++     * observed waits ranged from minutes to hours, which is not a test.
++     *
++     * `setprop debug.xmp.livelock <seconds>` makes this function report "no frame, no input space"
++     * for that many seconds of decode. That is not a simulation of the symptom — it drives the
++     * genuine spin path below, so the bound, the AVERROR_INVALIDDATA and mpv's own hwdec
++     * fail-count → force_fallback recovery all execute exactly as they would on a real starve.
++     * 0 (the default) is a single property read per frame and no behaviour change.
++     *
++     * ONE-SHOT, AND IT CLEARS THE PROPERTY ITSELF. The first version latched on VALUE CHANGE
++     * (`xmp_inject_secs != secs`), which meant a property left set re-armed the starve on every
++     * NEW decoder instance — forever. Measured twice, both times as a false failure of the code
++     * under test: 2026-09-21 a leftover `60` starved each freshly tuned stream and read as
++     * "preview not tuning", and later the same day a re-injection fired after the fallback had
++     * already succeeded starved the SOFTWARE decoder for 60s until the stream source drained and the
++     * stream ended. A test tool that outlives its own test is a liability — it fakes regressions
++     * in the thing it exists to verify.
++     *
++     * So: arm once, then immediately `__system_property_set` the key back to "0". The window is
++     * driven by the deadline captured at arm time, never by the property still being set, and a
++     * second run requires a deliberate second setprop.
++     *
++     * Read once per call and cached for a second, so this cannot itself become a per-frame cost.
++     */
++    {
++        static int64_t xmp_prop_checked_us;
++        static int xmp_inject_armed;
++        static int64_t xmp_inject_until_us;
++        const int64_t now_us = av_gettime_relative();
++#ifdef __ANDROID__
++        if (!xmp_inject_armed && now_us - xmp_prop_checked_us > 1000000) {
++            char pv[PROP_VALUE_MAX] = {0};
++            xmp_prop_checked_us = now_us;
++            if (__system_property_get("debug.xmp.livelock", pv) > 0 && pv[0] && pv[0] != '0') {
++                const int secs = atoi(pv);
++                if (secs > 0) {
++                    xmp_inject_armed = 1;
++                    xmp_inject_until_us = now_us + (int64_t)secs * 1000000;
++                    /* Disarm the SOURCE immediately: this injection is now owned by the deadline
++                     * above and nothing can re-trigger from a stale property value. */
++                    __system_property_set("debug.xmp.livelock", "0");
++                    av_log(avctx, AV_LOG_ERROR,
++                           "XMP: INJECTING decoder livelock for %ds (debug.xmp.livelock, "
++                           "one-shot — property cleared) — both ports will report starved\n", secs);
++                }
++            }
++        }
++        if (xmp_inject_armed && now_us >= xmp_inject_until_us) {
++            xmp_inject_armed = 0;
++            av_log(avctx, AV_LOG_ERROR, "XMP: injected livelock window ended; decoder unstarved\n");
++        }
++        xmp_starving = xmp_inject_armed != 0;
++#else
++        (void)xmp_prop_checked_us; (void)xmp_inject_armed; (void)xmp_inject_until_us; (void)now_us;
++#endif
++    }
++
+     /* poll for new frame */
+     ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, false);
+     if (ret != AVERROR(EAGAIN))
+         return ret;
+ 
+     /* feed decoder */
++    int xmp_stuck_spins = 0;
+     while (1) {
++        /* Injected starve: take the same branch a genuinely full input port takes, so the spin,
++         * the bound and the failure below are the REAL ones under test. */
++        if (xmp_starving) {
++            ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, true);
++            if (ret != AVERROR(EAGAIN))
++                return ret;
++            if (++xmp_stuck_spins > 625) {
++                av_log(avctx, AV_LOG_ERROR,
++                       "XMP: decoder livelocked — input and output ports both starved "
++                       "for %d polls with no progress; failing this decode so mpv can "
++                       "count it and fall back\n",
++                       xmp_stuck_spins);
++                return AVERROR_INVALIDDATA;
++            }
++            continue;
++        }
+         if (s->ctx->current_input_buffer < 0 && !s->ctx->draining) {
+             /* poll for input space */
+             index = ff_AMediaCodec_dequeueInputBuffer(s->ctx->codec, 0);
+@@ -519,12 +603,77 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+                  * return EAGAIN, which violate the design.
+                  */
+                 if (ff_AMediaCodec_infoTryAgainLater(s->ctx->codec, index) &&
+-                    ret == AVERROR(EAGAIN))
++                    ret == AVERROR(EAGAIN)) {
++                    /* XMP: BOUND THIS SPIN — it is an unbounded livelock, and it is
++                     * how live TV freezes on Android.
++                     *
++                     * Both ports EAGAIN means the codec accepted nothing and produced
++                     * nothing. Upstream that is a legitimate transient, so the loop
++                     * retries — but nothing here ever gives up, and the two ports can
++                     * deadlock each other permanently: MediaCodec does not return input
++                     * buffers until output buffers are released, so once the output side
++                     * stops draining, input starves forever and this spins at
++                     * INPUT_DEQUEUE_TIMEOUT_US (8ms) per pass with zero progress.
++                     *
++                     * MEASURED, Android emulator 2026-09-20 (pid 7165): a live PTS
++                     * discontinuity triggered mpv's reset_playback_state(), the decode
++                     * chain came back with the output side not draining, and the picture
++                     * froze permanently. The thread dump shows the decode thread inside
++                     * MediaCodec::dequeueInputBuffer — RUNNING, not blocked, which is why
++                     * it reads as healthy. The stream was fine throughout: 640 MB kept
++                     * arriving for a consumer that had stopped reading.
++                     *
++                     * Nothing upstream could see it. This function never returns, so the
++                     * decoder emits no error, mpv reports no failure, and every recovery
++                     * path in the app above it is dead code for this fault. A player-side
++                     * watchdog cannot fix it either: a second thread entering mpv to force
++                     * a reload deadlocks against the core lock (real ANR + SIGKILL, 2026-09-15).
++                     *
++                     * So it has to fail HERE, on the thread that can see it — but it must
++                     * fail the way mpv EXPECTS a hardware decoder to fail, which is the part
++                     * the first version of this got wrong.
++                     *
++                     * MEASURED 2026-09-21 (pid 15609): returning AVERROR_EXTERNAL here made
++                     * the fault FATAL on the first strike. vd_lavc's decode_frame() routes a
++                     * non-EOF/non-EAGAIN error to handle_err(), which increments
++                     * hwdec_fail_count to 1 — but receive_frame() only runs its fallback when
++                     * hwdec_fail_count >= hwdec-software-fallback (default 3). One strike is
++                     * below the threshold, so mpv's OWN recovery (force_fallback down the
++                     * hwdec list, re-queue the in-flight packets, `return 0` = force retry,
++                     * stream never stops) was skipped and the error propagated as fatal:
++                     * PT_QUIT -> MPV_END_FILE_REASON_QUIT -> the app's end-file handler tore
++                     * the session down 217ms after our own reload targeted it. The log read
++                     * "Error while decoding frame (hardware decoding)!" exactly ONCE where
++                     * three were required.
++                     *
++                     * AVERROR_INVALIDDATA is the correct signal: it reaches handle_err() the
++                     * same way, but as a COUNTABLE hardware-decode failure rather than a
++                     * terminal one. Three consecutive trips reach the threshold and mpv
++                     * recovers itself — which is what a frozen picture should look like to a
++                     * user: a stall, then the stream returns. hwdec_fail_count resets to 0 on
++                     * every successfully decoded frame (vd_lavc.c), so a healthy stream can
++                     * never accumulate strikes; only genuine zero-progress does.
++                     *
++                     * The bound is ~5s of zero progress (625 polls x 8ms), so the three
++                     * strikes mpv requires total ~16s — the same latency the unbounded
++                     * version took to trip once, now ending in recovery instead of a quit.
++                     */
++                    if (++xmp_stuck_spins > 625) {
++                        av_log(avctx, AV_LOG_ERROR,
++                               "XMP: decoder livelocked — input and output ports both starved "
++                               "for %d polls with no progress; failing this decode so mpv can "
++                               "count it and fall back\n",
++                               xmp_stuck_spins);
++                        return AVERROR_INVALIDDATA;
++                    }
+                     continue;
++                }
+                 return ret;
+             }
+             s->ctx->current_input_buffer = index;
+         }
++        /* Progress: an input buffer was obtained, so the ports are not deadlocked. */
++        xmp_stuck_spins = 0;
+ 
+         /* try to flush any buffered packet data */
+         if (s->buffered_pkt.size > 0) {

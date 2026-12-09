@@ -1,0 +1,16 @@
+[wrap-git]
+url = https://gitlab.freedesktop.org/gstreamer/meson-ports/ffmpeg.git
+revision = meson-8.0
+depth = 1
+clone-recursive = true
+# THE LIVE-TV FREEZE FIX. Without this line a fresh checkout fetches clean ffmpeg and builds
+# WITHOUT the MediaCodec livelock bound — silently, with the freeze back. See
+# packagefiles/README.md for what the patch does and why the return code is AVERROR_INVALIDDATA.
+# HLS REDUNDANT STREAMS. Same deal: without this entry a fresh checkout plays a main/backup-listed
+# channel (hr-fernsehen) with picture from one copy and sound from the other. See packagefiles/README.md.
+# TELETEXT without libzvbi (the Android engine is LGPL v3) and the meson port's OpenSSL licence test put right:
+# packagefiles/README.md.
+diff_files = ffmpeg-xmp-mediacodec-livelock.patch, ffmpeg-xmp-hls-redundant-streams.patch, ffmpeg-xmp-mediacodec-a53cc.patch, ffmpeg-xmp-teletext-declared-pages.patch, ffmpeg-xmp-teletext-decoder.patch, ffmpeg-xmp-openssl-licence-check.patch
+[provide]
+dependency_names = libavcodec, libavdevice, libavfilter, libavformat, libavutil, libswresample, libswscale
+program_names = ffmpeg

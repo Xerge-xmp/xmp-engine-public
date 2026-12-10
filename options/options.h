@@ -1,3 +1,5 @@
+// Modified by XMPlayer (Xerge-xmp), 2026.
+
 #ifndef MPLAYER_OPTIONS_H
 #define MPLAYER_OPTIONS_H
 

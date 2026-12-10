@@ -1,3 +1,5 @@
+# Modified by XMPlayer (Xerge-xmp), 2026.
+
 # booleans
 option('gpl', type: 'boolean', value: true, description: 'GPL (version 2 or later) build')
 option('cplayer', type: 'boolean', value: true, description: 'mpv CLI player')

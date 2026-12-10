@@ -1,5 +1,7 @@
 ![mpv logo](https://raw.githubusercontent.com/mpv-player/mpv.io/master/source/images/mpv-logo-128.png)
 
+> **Modified by XMPlayer (Xerge-xmp), 2026.**
+>
 > **This tree is xmp-engine, XMPlayer's build of mpv.** The **Android** engine (`build-xmp-android*.sh`, four ABIs) is
 > **LGPL version 3**: mpv with `-Dgpl=false`, FFmpeg with `gpl=disabled` and `version3=enabled`, OpenSSL 3 (Apache 2.0,
 > which goes with version 3 of the (L)GPL only), and no libzvbi (it holds GPL-2-only parts) — teletext is decoded by

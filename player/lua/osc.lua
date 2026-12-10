@@ -1,3 +1,5 @@
+-- Modified by XMPlayer (Xerge-xmp), 2026.
+
 local assdraw = require 'mp.assdraw'
 local msg = require 'mp.msg'
 local opt = require 'mp.options'

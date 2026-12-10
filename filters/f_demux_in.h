@@ -1,3 +1,5 @@
+// Modified by XMPlayer (Xerge-xmp), 2026.
+
 #pragma once
 
 #include "filter.h"

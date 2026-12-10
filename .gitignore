@@ -1,3 +1,5 @@
+# Modified by XMPlayer (Xerge-xmp), 2026.
+
 # meson subprojects — keep only the fetch recipes + packagefile overlays
 /subprojects/*
 !/subprojects/packagefiles

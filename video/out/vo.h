@@ -18,6 +18,8 @@
  *
  * You should have received a copy of the GNU Lesser General Public
  * License along with mpv.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ * Modified by XMPlayer (Xerge-xmp), 2026.
  */
 
 #ifndef MPLAYER_VIDEO_OUT_H

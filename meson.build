@@ -1,3 +1,5 @@
+# Modified by XMPlayer (Xerge-xmp), 2026.
+
 project('mpv',
         'c',
         license: ['GPL2+', 'LGPL2.1+'],

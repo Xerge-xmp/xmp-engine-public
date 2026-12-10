@@ -1,3 +1,5 @@
+// Modified by XMPlayer (Xerge-xmp), 2026.
+
 #include "common/common.h"
 #include "demux/demux.h"
 #include "demux/packet.h"
